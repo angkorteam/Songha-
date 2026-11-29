@@ -1592,7 +1592,20 @@ def start_buy_qr(uid, mi, pi):
     con.commit()
     con.close()
 
-    png = make_qr(code, amount, cur) if (STATIC_KHQR and qr_on()) else None
+    png = None
+    if PAYWAY_ON:
+        try:
+            pw = payway_create(amount, code)
+            png = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                               "qr_%s.png" % code)
+            import khqr as _k
+            _k.render(pw["qr"], png, box=9, border=3)
+            print("[pw] buy qr %s %s" % (code, amount))
+        except Exception as e:
+            print("[pw] buy create failed: %s" % e)
+            png = None
+    if not png and STATIC_KHQR and qr_on():
+        png = make_qr(code, amount, cur)
     text = ("🎮 <b>%s</b> · %s\n\n"
             "Pay        <b>%s</b>%s\n"
             "Price      <b>%s</b>\n"
@@ -2136,6 +2149,7 @@ def ticker():
             tick_once()
             if PAYWAY_ON:
                 payway_poll()
+                payway_poll_buys()
             binance_poll()
             if n % 3 == 0:
                 usdt_poll()
@@ -2811,6 +2825,49 @@ def payway_poll():
             kv_set(seen, "1")
             for a in admins():
                 send(a, "💳 PayWay <code>%s</code>: %s" % (code, esc(act)))
+
+
+def payway_poll_buys():
+    """A paid purchase mints its key; a scan alone never does."""
+    con = db()
+    rows = con.execute("SELECT * FROM buys WHERE status='wait'").fetchall()
+    con.close()
+    for r in rows:
+        code = r["code"]
+        blob = kv_get("pw:%s" % code)
+        if not blob:
+            continue
+        try:
+            cid = json.loads(blob).get("client_id")
+        except Exception:
+            continue
+        if not cid:
+            continue
+        st = payway_paid(cid)
+        if st is None:
+            continue
+        act = st["action"]
+        if act in ("request_qr", "", "wait_for_pay", "wait_for_payment",
+                   "scanned", "scan", "pending", "processing", "in_progress"):
+            continue
+        if act not in ("success", "paid", "completed", "payment_success",
+                       "transaction_completed", "approved", "settled"):
+            seen = "pw_seen:%s:%s" % (code, act)
+            if not kv_get(seen):
+                kv_set(seen, "1")
+                for a in admins():
+                    send(a, "💳 PayWay buy <code>%s</code>: %s" % (code, esc(act)))
+            continue
+        con = db()
+        cur = con.execute("UPDATE buys SET status='paid' WHERE id=? AND status='wait'",
+                          (r["id"],))
+        con.commit()
+        claimed = cur.rowcount == 1
+        con.close()
+        if not claimed:
+            continue
+        ok, msg = deliver_buy(r)
+        print("[pw] buy %s delivered=%s %s" % (code, ok, msg))
 
 
 def start_topup(uid, cents):
