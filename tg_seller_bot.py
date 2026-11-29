@@ -2406,9 +2406,9 @@ def home_text(uid):
     con.close()
     name = (row["first_name"] or row["username"] or "") if row else ""
 
-    head = prem("hi")
-    head += (" <b>%s</b>" % esc(name)) if name else " <b>%s</b>" % BOT_NAME
-    head = "👋 <b>Welcome to Angkor Store</b>\n" + head
+    # no custom emoji on the title line: a wrong id there reads as the wrong game
+    title = esc(name) if name else BOT_NAME
+    head = "👋 <b>Welcome to Angkor Store</b>\n<b>%s</b>" % title
     return ("%s\n\n"
             "<blockquote>%s Balance  <code>%s</code>\n"
             "%s Online  ·  <b>%d</b> keys delivered</blockquote>\n\n"
