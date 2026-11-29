@@ -402,16 +402,38 @@ PREM_SLOTS = {
 }
 
 
+PREM_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "prem.json")
+_PREM_FILE = {"mtime": 0, "data": {}}
+
+
+def prem_file():
+    try:
+        mt = os.path.getmtime(PREM_FILE)
+    except OSError:
+        return {}
+    if mt != _PREM_FILE["mtime"]:
+        try:
+            with open(PREM_FILE, encoding="utf-8") as f:
+                _PREM_FILE["data"] = json.load(f)
+            _PREM_FILE["mtime"] = mt
+        except Exception:
+            pass
+    return _PREM_FILE["data"]
+
+
 def prem(slot):
-    """Premium (custom) emoji when the admin stored an id, plain emoji otherwise.
+    """Pack emoji from prem.json, overridden by /prem in the DB.
 
     Inline keyboard labels cannot carry custom emoji -- only message text can.
     """
     ch = PREM_SLOTS.get(slot, "\u2728")
+    eid = ""
     try:
         eid = (kv_get("prem:%s" % slot, "") or "").strip()
     except Exception:
         eid = ""
+    if not eid:
+        eid = (prem_file().get(slot) or "").strip()
     if eid.isdigit():
         return '<tg-emoji emoji-id="%s">%s</tg-emoji>' % (eid, ch)
     return ch
@@ -421,8 +443,9 @@ def prem_status():
     rows = []
     for slot, ch in PREM_SLOTS.items():
         eid = (kv_get("prem:%s" % slot, "") or "").strip()
+        src = eid or ((prem_file().get(slot) or "").strip())
         rows.append("%s <code>%s</code> %s"
-                    % (ch, slot, ("✅ " + eid) if eid else "—"))
+                    % (ch, slot, ("✅ " + src) if src else "—"))
     return "\n".join(rows)
 
 
