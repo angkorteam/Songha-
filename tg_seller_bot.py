@@ -53,7 +53,7 @@ def load_env(path=None):
 load_env()
 
 BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN",
-                           "8917063081:AAEBq_1wMnLQPAUWjrAM1USDzpGPaLhPhIo")
+                           "9058121419:AAEZnYi-fLxiaERsw_NmUxDK9QRprH4nEmU")
 _TOKEN_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "BOT_TOKEN.txt")
 try:
     with open(_TOKEN_FILE, encoding="utf-8") as _f:
