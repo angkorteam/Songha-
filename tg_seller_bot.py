@@ -2116,7 +2116,7 @@ def ticker():
 def qr_on():
     """QR on by default; /qr off hides it. The QR carries an exact dollar
     amount, which is the only way a payment matches without a human."""
-    return (kv_get("cfg:qr") or "0").strip() == "1"
+    return (kv_get("cfg:qr") or "1").strip() != "0"
 
 
 def pay_link_line():
