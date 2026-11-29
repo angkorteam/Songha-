@@ -1,0 +1,3410 @@
+#!/usr/bin/env python3
+"""
+tg_seller_bot.py — Angkor Eternal shop bot.
+
+Model copied from @OneKeyStore_bot: a wallet, not a per-order checkout.
+
+    /start   Buy Now · Top Up · My Order · Balance · Contact Admin
+    Top Up   pick amount -> unique KHR figure -> pay -> balance credited
+    Buy      pick plan  -> balance debited   -> key minted and sent
+
+Automatic payment matching comes from the webhook: a bank SMS forwarder,
+MacroDroid/Tasker, a PayWay callback, or an admin pasting the SMS into the bot.
+
+Single file, stdlib only.
+
+    python -u tg_seller_bot.py            # run shop + webhook
+    python tg_seller_bot.py --selftest    # check token, panel, db
+"""
+
+import argparse
+import html
+import json
+import os
+import re
+import sqlite3
+import ssl
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+# ============================== CONFIG ==============================
+
+def load_env(path=None):
+    path = path or os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip()
+                v = v.strip().strip('"').strip("'")
+                if k and k not in os.environ:
+                    os.environ[k] = v
+    except OSError:
+        pass
+
+
+load_env()
+
+BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN",
+                           "8917063081:AAEBq_1wMnLQPAUWjrAM1USDzpGPaLhPhIo")
+_TOKEN_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "BOT_TOKEN.txt")
+try:
+    with open(_TOKEN_FILE, encoding="utf-8") as _f:
+        _tok = _f.read().strip()
+        if ":" in _tok:
+            BOT_TOKEN = _tok
+except OSError:
+    pass
+BOT_NAME = "ANGKOR ETERNAL"
+SUPPORT = "@AngkorExternal"
+PAY_LINK = "https://link.payway.com.kh/ABAPAYrz590529r"   # open amount, KHR
+PAY_QR_FILE = ""                                          # optional static KHQR png
+STATIC_KHQR = ("00020101021130510016abaakhppxxx@abaa01151260212013635580208ABA Bank52047832"
+               "53031165802KH5925X4 GAMING FF by S.CHEI kh6010PHNOM PENH624268380010PAYWAY@ABA"
+               "0107160744202090321340306304E630")
+QR_CURRENCY = "USD"         # what that QR accepts: KHR or USD
+MERCHANT = "X4 GAMING FF by S.CHEI kh"
+BANNER_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "banner.png")
+KHR_RATE = 4100
+
+PANEL_BASE = "https://140.245.202.76"
+PANEL_TOKEN_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "API_TOKEN.txt")
+
+PLANS = [
+    {"days": 1,  "credits": 1, "cents": 50,  "label": "1 Day"},
+    {"days": 7,  "credits": 3, "cents": 150, "label": "7 Days"},
+    {"days": 15, "credits": 5, "cents": 250, "label": "15 Days"},
+    {"days": 30, "credits": 7, "cents": 350, "label": "30 Days"},
+]
+
+# first screen of Buy Now — the products you sell
+MODES = [
+    {"key": "angkor",     "label": "ANGKOR",     "note": "",
+     "cents": [200, 400, 800, 1200]},
+    {"key": "angkor_txr", "label": "ANGKOR TXR", "note": "",
+     "cents": [200, 400, 800, 1200]},
+]
+
+TOPUPS = [100, 300, 500, 1000]      # cents: $1, $3, $5, $10
+TOPUP_TTL = 300                     # seconds a QR stays payable
+PAY_CHAT_IDS = []
+AUTO_CREDIT = False                # master switch (kept for compatibility)
+AUTO_DEFAULT = {"ABA": False, "USDT": False, "BINANCE": False}
+
+
+def auto_map():
+    try:
+        m = json.loads(kv_get("cfg:auto") or "")
+        if isinstance(m, dict):
+            return m
+    except Exception:
+        pass
+    return dict(AUTO_DEFAULT)
+
+
+def auto_ok(source):
+    """Auto only where the server can prove the money itself.
+
+    USDT  -> the blockchain is the proof; a tx to your address cannot be faked.
+    ABA   -> needs a signed PayWay callback before it can be trusted.
+    BINANCE -> needs a working Pay API key.
+    Everything else waits for a human Approve.
+    """
+    src = (source or "").upper()
+    if src == "USDT":
+        return bool(usdt_addr())      # on-chain proof
+    if src == "ABA":
+        return True                    # webhook is secret-protected
+    return False                       # Binance needs a working Pay API key
+BINANCE_ID = ""                    # your Binance Pay ID (numbers)
+BINANCE_QR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "binance_qr.png")
+BINANCE_QR_LINK = "https://app.binance.com/uni-qr/JY1GdShu"
+USDT_ADDRESS = ""                  # your BEP20 (Binance Smart Chain) address
+USDT_CONTRACT = "0x55d398326f99059ff775485246999027b3197955"   # USDT BEP20
+BSC_RPC = "https://bsc-dataseed.binance.org"                   # e.g. [-1001234567890] — only these feed payments
+
+WEBHOOK_PORT = int(os.environ.get("PORT", "8777"))
+SECRET_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "WEBHOOK_SECRET.txt")
+
+
+def load_secret():
+    """A real secret, generated once and kept out of the repo."""
+    env = os.environ.get("WEBHOOK_SECRET", "").strip()
+    if len(env) >= 16:
+        return env
+    try:
+        with open(SECRET_FILE, encoding="utf-8") as f:
+            v = f.read().strip()
+            if len(v) >= 24:
+                return v
+    except OSError:
+        pass
+    import secrets as _secrets
+    v = _secrets.token_urlsafe(24)
+    with open(SECRET_FILE, "w", encoding="utf-8") as f:
+        f.write(v)
+    print("[hook] new secret written to", SECRET_FILE)
+    return v
+
+
+WEBHOOK_SECRET = load_secret()
+START_TS = time.time()
+DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "shop.db")
+ADMIN_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ADMIN_ID.txt")
+ADMIN_IDS = []
+
+
+
+# ============================== I18N ==============================
+
+LANGS = [
+    ("en", "🇬🇧 English"),
+    ("km", "🇰🇭 ខ្មែរ"),
+    ("id", "🇮🇩 Indonesia"),
+    ("hi", "🇮🇳 हिन्दी"),
+    ("vi", "🇻🇳 Tiếng Việt"),
+    ("ms", "🇲🇾 Melayu"),
+    ("fil", "🇵🇭 Filipino"),
+    ("my", "🇲🇲 မြန်မာ"),
+]
+
+T_DEFAULT = {
+    "en": {
+        "buy": "🛒 Buy Now", "topup": "💳 Top Up", "orders": "📦 My Order",
+        "balance": "💰 Balance", "contact": "☎️ Contact", "menu": "🏠 Menu",
+        "back": "⬅ Back", "lang": "🌐 Language",
+        "tagline": "⚡ Instant delivery · 24/7\n👇 Pick an option below",
+        "choose_product": "🛒 <b>Buy Now</b>\n\nChoose your product.",
+        "choose_amount": "💳 <b>Top Up</b>\n\nChoose an amount — the QR appears instantly.",
+        "choose_duration": "Choose duration.",
+        "wallet": "💼 <b>Wallet</b>\n\nBalance  <b>%s</b>\nSpent    %s",
+        "key_ready": "✅ <b>Key ready</b>",
+        "copy_hint": "Copy the key and activate it in the app.",
+        "no_orders": "📦 <b>My Order</b>\n\nNothing yet. Tap 🛒 Buy Now to start.",
+        "my_orders": "📦 <b>My Order</b>",
+        "contact_title": "☎️ <b>Contact</b>\n\n<code>%s</code>\n\nTap below to open the chat.",
+        "scan_pay": "Scan and pay",
+        "valid": "⏳ Valid for %d minutes after sending",
+        "auto": "Credited automatically once the transfer lands.",
+        "not_enough": "Not enough balance. Top up first.",
+        "lang_title": "🌐 <b>Choose language</b>",
+        "use_buttons": "👇 Use the buttons below.",
+        "expired": "⌛ <b>QR expired</b>\n\nPick an amount again.",
+    },
+    "km": {
+        "buy": "🛒 ទិញ", "topup": "💳 បញ្ចូលលុយ", "orders": "📦 ការបញ្ជាទិញ",
+        "balance": "💰 សមតុល្យ", "contact": "☎️ ទំនាក់ទំនង", "menu": "🏠 មីនុយ",
+        "back": "⬅ ថយក្រោយ", "lang": "🌐 ភាសា",
+        "tagline": "⚡ ដឹកជញ្ជូនភ្លាម · ២៤/៧\n👇 ជ្រើសរើសខាងក្រោម",
+        "choose_product": "🛒 <b>ទិញ</b>\n\nជ្រើសរើសផលិតផល។",
+        "choose_amount": "💳 <b>បញ្ចូលលុយ</b>\n\nជ្រើសចំនួន — QR ចេញភ្លាម។",
+        "choose_duration": "ជ្រើសរើសរយៈពេល។",
+        "wallet": "💼 <b>កាបូប</b>\n\nសមតុល្យ  <b>%s</b>\nចំណាយ    %s",
+        "key_ready": "✅ <b>Key រួចរាល់</b>",
+        "copy_hint": "ចម្លង key ហើយបើកវាក្នុង app ។",
+        "no_orders": "📦 <b>ការបញ្ជាទិញ</b>\n\nមិនទាន់មាន។ ចុច 🛒 ទិញ ដើម្បីចាប់ផ្តើម។",
+        "my_orders": "📦 <b>ការបញ្ជាទិញ</b>",
+        "contact_title": "☎️ <b>ទំនាក់ទំនង</b>\n\n<code>%s</code>\n\nចុចខាងក្រោមដើម្បីបើក chat ។",
+        "scan_pay": "ស្កេន ហើយបង់",
+        "valid": "⏳ មានសុពលភាព %d នាទី ក្រោយផ្ញើ",
+        "auto": "លុយចូលកាបូបស្វ័យប្រវត្តិពេលផ្ទេរបាន។",
+        "not_enough": "សមតុល្យមិនគ្រប់។ បញ្ចូលលុយមុន។",
+        "lang_title": "🌐 <b>ជ្រើសរើសភាសា</b>",
+        "use_buttons": "👇 ប្រើប៊ូតុងខាងក្រោម។",
+        "expired": "⌛ <b>QR ផុតម៉ោង</b>\n\nជ្រើសចំនួនម្តងទៀត។",
+    },
+    "id": {
+        "buy": "🛒 Beli", "topup": "💳 Isi Saldo", "orders": "📦 Pesanan",
+        "balance": "💰 Saldo", "contact": "☎️ Kontak", "menu": "🏠 Menu",
+        "back": "⬅ Kembali", "lang": "🌐 Bahasa",
+        "tagline": "⚡ Pengiriman instan · 24/7\n👇 Pilih di bawah",
+        "choose_product": "🛒 <b>Beli</b>\n\nPilih produk Anda.",
+        "choose_amount": "💳 <b>Isi Saldo</b>\n\nPilih nominal — QR muncul seketika.",
+        "choose_duration": "Pilih durasi.",
+        "wallet": "💼 <b>Dompet</b>\n\nSaldo   <b>%s</b>\nTerpakai %s",
+        "key_ready": "✅ <b>Key siap</b>",
+        "copy_hint": "Salin key dan aktifkan di aplikasi.",
+        "no_orders": "📦 <b>Pesanan</b>\n\nBelum ada. Tekan 🛒 Beli untuk mulai.",
+        "my_orders": "📦 <b>Pesanan</b>",
+        "contact_title": "☎️ <b>Kontak</b>\n\n<code>%s</code>\n\nTekan di bawah untuk membuka chat.",
+        "scan_pay": "Scan dan bayar",
+        "valid": "⏳ Berlaku %d menit setelah dikirim",
+        "auto": "Saldo masuk otomatis setelah transfer.",
+        "not_enough": "Saldo tidak cukup. Isi saldo dulu.",
+        "lang_title": "🌐 <b>Pilih bahasa</b>",
+        "use_buttons": "👇 Gunakan tombol di bawah.",
+        "expired": "⌛ <b>QR kedaluwarsa</b>\n\nPilih nominal lagi.",
+    },
+    "hi": {
+        "buy": "🛒 खरीदें", "topup": "💳 टॉप अप", "orders": "📦 ऑर्डर",
+        "balance": "💰 बैलेंस", "contact": "☎️ संपर्क", "menu": "🏠 मेनू",
+        "back": "⬅ वापस", "lang": "🌐 भाषा",
+        "tagline": "⚡ तुरंत डिलीवरी · 24/7\n👇 नीचे चुनें",
+        "choose_product": "🛒 <b>खरीदें</b>\n\nअपना प्रोडक्ट चुनें।",
+        "choose_amount": "💳 <b>टॉप अप</b>\n\nराशि चुनें — QR तुरंत आएगा।",
+        "choose_duration": "अवधि चुनें।",
+        "wallet": "💼 <b>वॉलेट</b>\n\nबैलेंस  <b>%s</b>\nखर्च     %s",
+        "key_ready": "✅ <b>Key तैयार</b>",
+        "copy_hint": "Key कॉपी करें और ऐप में सक्रिय करें।",
+        "no_orders": "📦 <b>ऑर्डर</b>\n\nअभी कुछ नहीं। शुरू करने के लिए 🛒 खरीदें दबाएँ।",
+        "my_orders": "📦 <b>ऑर्डर</b>",
+        "contact_title": "☎️ <b>संपर्क</b>\n\n<code>%s</code>\n\nचैट खोलने के लिए नीचे दबाएँ।",
+        "scan_pay": "स्कैन करें और भुगतान करें",
+        "valid": "⏳ भेजने के %d मिनट तक मान्य",
+        "auto": "ट्रांसफर के बाद बैलेंस अपने आप जुड़ जाएगा।",
+        "not_enough": "बैलेंस कम है। पहले टॉप अप करें।",
+        "lang_title": "🌐 <b>भाषा चुनें</b>",
+        "use_buttons": "👇 नीचे दिए बटन इस्तेमाल करें।",
+        "expired": "⌛ <b>QR समाप्त</b>\n\nफिर से राशि चुनें।",
+    },
+    "th": {
+        "buy": "🛒 ซื้อ", "topup": "💳 เติมเงิน", "orders": "📦 คำสั่งซื้อ",
+        "balance": "💰 ยอดเงิน", "contact": "☎️ ติดต่อ", "menu": "🏠 เมนู",
+        "back": "⬅ กลับ", "lang": "🌐 ภาษา",
+        "tagline": "⚡ ส่งทันที · 24/7\n👇 เลือกด้านล่าง",
+        "choose_product": "🛒 <b>ซื้อ</b>\n\nเลือกสินค้าของคุณ",
+        "choose_amount": "💳 <b>เติมเงิน</b>\n\nเลือกจำนวน — QR ขึ้นทันที",
+        "choose_duration": "เลือกระยะเวลา",
+        "wallet": "💼 <b>กระเป๋า</b>\n\nยอดเงิน  <b>%s</b>\nใช้ไป    %s",
+        "key_ready": "✅ <b>Key พร้อมแล้ว</b>",
+        "copy_hint": "คัดลอก key แล้วเปิดใช้งานในแอป",
+        "no_orders": "📦 <b>คำสั่งซื้อ</b>\n\nยังไม่มี กด 🛒 ซื้อ เพื่อเริ่ม",
+        "my_orders": "📦 <b>คำสั่งซื้อ</b>",
+        "contact_title": "☎️ <b>ติดต่อ</b>\n\n<code>%s</code>\n\nกดด้านล่างเพื่อเปิดแชท",
+        "scan_pay": "สแกนและชำระเงิน",
+        "valid": "⏳ ใช้ได้ %d นาทีหลังส่ง",
+        "auto": "ยอดเงินเข้าอัตโนมัติเมื่อโอนสำเร็จ",
+        "not_enough": "ยอดเงินไม่พอ กรุณาเติมเงิน",
+        "lang_title": "🌐 <b>เลือกภาษา</b>",
+        "use_buttons": "👇 ใช้ปุ่มด้านล่าง",
+        "expired": "⌛ <b>QR หมดอายุ</b>\n\nเลือกจำนวนอีกครั้ง",
+    },
+    "vi": {
+        "buy": "🛒 Mua", "topup": "💳 Nạp tiền", "orders": "📦 Đơn hàng",
+        "balance": "💰 Số dư", "contact": "☎️ Liên hệ", "menu": "🏠 Menu",
+        "back": "⬅ Quay lại", "lang": "🌐 Ngôn ngữ",
+        "tagline": "⚡ Giao ngay · 24/7\n👇 Chọn bên dưới",
+        "choose_product": "🛒 <b>Mua</b>\n\nChọn sản phẩm của bạn.",
+        "choose_amount": "💳 <b>Nạp tiền</b>\n\nChọn số tiền — QR hiện ngay.",
+        "choose_duration": "Chọn thời hạn.",
+        "wallet": "💼 <b>Ví</b>\n\nSố dư   <b>%s</b>\nĐã dùng %s",
+        "key_ready": "✅ <b>Key đã sẵn sàng</b>",
+        "copy_hint": "Sao chép key và kích hoạt trong ứng dụng.",
+        "no_orders": "📦 <b>Đơn hàng</b>\n\nChưa có. Nhấn 🛒 Mua để bắt đầu.",
+        "my_orders": "📦 <b>Đơn hàng</b>",
+        "contact_title": "☎️ <b>Liên hệ</b>\n\n<code>%s</code>\n\nNhấn bên dưới để mở chat.",
+        "scan_pay": "Quét và thanh toán",
+        "valid": "⏳ Có hiệu lực %d phút sau khi gửi",
+        "auto": "Số dư tự động cộng khi chuyển khoản.",
+        "not_enough": "Số dư không đủ. Nạp tiền trước.",
+        "lang_title": "🌐 <b>Chọn ngôn ngữ</b>",
+        "use_buttons": "👇 Dùng các nút bên dưới.",
+        "expired": "⌛ <b>QR hết hạn</b>\n\nChọn số tiền lại.",
+    },
+    "ms": {"buy": "🛒 Beli", "topup": "💳 Tambah Nilai", "orders": "📦 Pesanan", "balance": "💰 Baki", "contact": "☎️ Hubungi", "menu": "🏠 Menu", "back": "⬅ Kembali", "lang": "🌐 Bahasa", "tagline": "⚡ Penghantaran segera · 24/7\n👇 Pilih di bawah", "choose_product": "🛒 <b>Beli</b>\n\nPilih produk anda.", "choose_amount": "💳 <b>Tambah Nilai</b>\n\nPilih jumlah — QR muncul serta-merta.", "choose_duration": "Pilih tempoh.", "wallet": "💼 <b>Dompet</b>\n\nBaki     <b>%s</b>\nDibelanja %s", "key_ready": "✅ <b>Key sedia</b>", "copy_hint": "Salin key dan aktifkan dalam aplikasi.", "no_orders": "📦 <b>Pesanan</b>\n\nBelum ada. Tekan 🛒 Beli untuk mula.", "my_orders": "📦 <b>Pesanan</b>", "contact_title": "☎️ <b>Hubungi</b>\n\n<code>%s</code>\n\nTekan di bawah untuk buka chat.", "scan_pay": "Imbas dan bayar", "valid": "⏳ Sah %d minit selepas dihantar", "auto": "Baki ditambah automatik selepas pemindahan.", "not_enough": "Baki tidak cukup. Tambah nilai dahulu.", "lang_title": "🌐 <b>Pilih bahasa</b>", "use_buttons": "👇 Guna butang di bawah.", "expired": "⌛ <b>QR tamat tempoh</b>\n\nPilih jumlah semula."},
+    "fil": {"buy": "🛒 Bumili", "topup": "💳 Mag-load", "orders": "📦 Order", "balance": "💰 Balanse", "contact": "☎️ Makipag-ugnayan", "menu": "🏠 Menu", "back": "⬅ Bumalik", "lang": "🌐 Wika", "tagline": "⚡ Agarang delivery · 24/7\n👇 Pumili sa ibaba", "choose_product": "🛒 <b>Bumili</b>\n\nPiliin ang produkto.", "choose_amount": "💳 <b>Mag-load</b>\n\nPumili ng halaga — lalabas agad ang QR.", "choose_duration": "Pumili ng tagal.", "wallet": "💼 <b>Pitaka</b>\n\nBalanse  <b>%s</b>\nNagastos %s", "key_ready": "✅ <b>Handa na ang key</b>", "copy_hint": "Kopyahin ang key at i-activate sa app.", "no_orders": "📦 <b>Order</b>\n\nWala pa. Pindutin 🛒 Bumili.", "my_orders": "📦 <b>Order</b>", "contact_title": "☎️ <b>Makipag-ugnayan</b>\n\n<code>%s</code>\n\nPindutin sa ibaba.", "scan_pay": "I-scan at magbayad", "valid": "⏳ Valid ng %d minuto pagkatapos ipadala", "auto": "Awtomatikong nadadagdag ang balanse kapag pumasok ang bayad.", "not_enough": "Kulang ang balanse. Mag-load muna.", "lang_title": "🌐 <b>Pumili ng wika</b>", "use_buttons": "👇 Gamitin ang mga button sa ibaba.", "expired": "⌛ <b>Nag-expire ang QR</b>\n\nPumili muli ng halaga."},
+    "my": {"buy": "🛒 ဝယ်ရန်", "topup": "💳 ငွေဖြည့်", "orders": "📦 အော်ဒါ", "balance": "💰 လက်ကျန်", "contact": "☎️ ဆက်သွယ်", "menu": "🏠 မီနူး", "back": "⬅ နောက်သို့", "lang": "🌐 ဘာသာ", "tagline": "⚡ ချက်ချင်း ပို့ဆောင် · 24/7\n👇 အောက်တွင် ရွေးပါ", "choose_product": "🛒 <b>ဝယ်ရန်</b>\n\nထုတ်ကုန် ရွေးပါ။", "choose_amount": "💳 <b>ငွေဖြည့်</b>\n\nပမာဏ ရွေးပါ — QR ချက်ချင်း ပေါ်လာမည်။", "choose_duration": "ကာလ ရွေးပါ။", "wallet": "💼 <b>ပိုက်ဆံအိတ်</b>\n\nလက်ကျန် <b>%s</b>\nသုံးပြီး %s", "key_ready": "✅ <b>Key အသင့်</b>", "copy_hint": "Key ကို ကူးယူပြီး အက်ပ်တွင် ဖွင့်ပါ။", "no_orders": "📦 <b>အော်ဒါ</b>\n\nမရှိသေးပါ။ 🛒 ဝယ်ရန် နှိပ်ပါ။", "my_orders": "📦 <b>အော်ဒါ</b>", "contact_title": "☎️ <b>ဆက်သွယ်</b>\n\n<code>%s</code>\n\nအောက်တွင် နှိပ်ပါ။", "scan_pay": "စကင်ဖတ်ပြီး ပေးချေပါ", "valid": "⏳ ပို့ပြီး %d မိနစ် အထိ အသုံးပြုနိုင်", "auto": "ငွေလွှဲပြီးပါက လက်ကျန် အလိုအလျောက် တိုးလာမည်။", "not_enough": "လက်ကျန် မလုံလောက်ပါ။ အရင် ငွေဖြည့်ပါ။", "lang_title": "🌐 <b>ဘာသာစကား ရွေးပါ</b>", "use_buttons": "👇 အောက်က ခလုတ်များ သုံးပါ။", "expired": "⌛ <b>QR သက်တမ်းကုန်</b>\n\nပမာဏ ပြန်ရွေးပါ။"},
+}
+
+
+
+# ---- editable strings: strings.json next to the bot, hot-reloaded ----
+
+STRINGS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "strings.json")
+T = T_DEFAULT
+_T_STATE = {"mtime": 0.0}
+_OVR_CACHE = {}
+
+
+def table():
+    """File strings, with the admin's overrides from the database on top."""
+    global T
+    try:
+        m = os.path.getmtime(STRINGS_FILE)
+    except OSError:
+        m = 0.0
+    if m and m != _T_STATE["mtime"]:
+        try:
+            with open(STRINGS_FILE, encoding="utf-8") as f:
+                data = json.load(f)
+            merged = {lang: dict(vals) for lang, vals in T_DEFAULT.items()}
+            for lang, vals in (data or {}).items():
+                if isinstance(vals, dict):
+                    merged.setdefault(lang, {}).update(vals)
+            T = merged
+            _T_STATE["mtime"] = m
+            print("[i18n] strings reloaded")
+        except Exception as e:
+            print("[i18n] %s" % e)
+
+    out = {lang: dict(vals) for lang, vals in T.items()}
+    ovr = kv_get("ovr:strings")
+    if ovr:
+        cached = _OVR_CACHE.get("json")
+        if cached != ovr:
+            try:
+                _OVR_CACHE["json"] = ovr
+                _OVR_CACHE["data"] = json.loads(ovr)
+            except Exception as e:
+                print("[i18n] overrides: %s" % e)
+                _OVR_CACHE["data"] = {}
+        for lang, vals in (_OVR_CACHE.get("data") or {}).items():
+            if isinstance(vals, dict):
+                out.setdefault(lang, {}).update(vals)
+    return out
+
+
+def write_default_strings():
+    if os.path.exists(STRINGS_FILE):
+        return
+    with open(STRINGS_FILE, "w", encoding="utf-8") as f:
+        json.dump(T_DEFAULT, f, ensure_ascii=False, indent=2)
+    print("[i18n] wrote", STRINGS_FILE)
+
+
+
+def lang_of(uid):
+    return kv_get("lang:%d" % uid, "en") or "en"
+
+
+def set_lang(uid, code):
+    if code in T:
+        kv_set("lang:%d" % uid, code)
+
+
+def tr(uid, key, *args):
+    tbl = table().get(lang_of(uid), T["en"])
+    s = tbl.get(key) or T["en"].get(key) or key
+    return s % args if args else s
+
+
+EMOJI_KEYS = ["buy", "topup", "orders", "balance", "contact", "menu", "back", "lang"]
+
+
+def split_emoji(s):
+    parts = s.split(" ", 1)
+    if len(parts) == 2 and parts[0] and not parts[0][0].isalnum():
+        return parts[0], parts[1]
+    return "", s
+
+
+def emoji_map():
+    try:
+        return json.loads(kv_get("cfg:emoji") or "{}")
+    except Exception:
+        return {}
+
+
+def default_emoji(key):
+    e, _ = split_emoji(T_DEFAULT["en"].get(key, ""))
+    return e
+
+
+def emoji_of(key):
+    return emoji_map().get(key) or default_emoji(key)
+
+
+def set_emoji(key, value):
+    m = emoji_map()
+    if value in ("-", ""):
+        m.pop(key, None)
+    else:
+        m[key] = value
+    kv_set("cfg:emoji", json.dumps(m, ensure_ascii=False))
+
+
+def core_text(uid, key):
+    """The label without its emoji, in the user's language."""
+    tbl = table().get(lang_of(uid), T["en"])
+    raw = tbl.get(key) or T["en"].get(key) or key
+    return split_emoji(raw)[1]
+
+
+def cemoji_map():
+    try:
+        return json.loads(kv_get("cfg:cemoji") or "{}")
+    except Exception:
+        return {}
+
+
+def set_cemoji(key, cid, alt):
+    m = cemoji_map()
+    if not cid:
+        m.pop(key, None)
+    else:
+        m[key] = {"id": cid, "alt": alt}
+    kv_set("cfg:cemoji", json.dumps(m, ensure_ascii=False))
+
+
+def mb(uid, key, style=None, data=None):
+    """A reply-keyboard button with the plain label."""
+    d = {"text": btn(uid, key)}
+    if data:
+        d["callback_data"] = data
+    if style:
+        d["style"] = style
+    return d
+
+
+def btn(uid, key):
+    """The label exactly as written in strings.json — emoji included, static."""
+    tbl = table().get(lang_of(uid), T["en"])
+    return tbl.get(key) or T["en"].get(key) or key
+
+
+def lang_kb():
+    rows, row = [], []
+    for code, label in LANGS:
+        row.append({"text": label, "callback_data": "lang:%s" % code, "style": "primary"})
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    return rows
+
+
+# ============================== PLUMBING ==============================
+
+TG = "https://api.telegram.org/bot%s/" % BOT_TOKEN
+CTX = ssl.create_default_context()
+CTX.check_hostname = False
+CTX.verify_mode = ssl.CERT_NONE
+
+
+def admins():
+    env = os.environ.get("ADMIN_IDS", "").strip()
+    if env:
+        try:
+            ids = [int(x) for x in re.split(r"[,\s]+", env) if x]
+            if ids:
+                return ids
+        except Exception:
+            pass
+    try:
+        with open(ADMIN_FILE, encoding="utf-8") as f:
+            ids = [int(x) for x in re.split(r"[,\s]+", f.read().strip()) if x]
+            if ids:
+                return ids
+    except Exception:
+        pass
+    return ADMIN_IDS
+
+
+def tg(method, params=None, timeout=35):
+    data = None
+    headers = {"User-Agent": "angkor-shop/1.0"}
+    if params is not None:
+        data = json.dumps(params).encode()
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(TG + method, data=data, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=CTX) as r:
+            body = json.loads(r.read().decode("utf-8", "replace"))
+            if not body.get("ok"):
+                print("[tg] %s -> %s" % (method, body.get("description")))
+            return body
+    except urllib.error.HTTPError as e:
+        try:
+            detail = json.loads(e.read().decode("utf-8", "replace")).get("description")
+        except Exception:
+            detail = str(e)
+        print("[tg] %s -> %s" % (method, detail))
+        return {"ok": False, "description": detail}
+    except Exception as e:
+        print("[tg] %s failed: %s" % (method, e))
+        return {"ok": False}
+
+
+def send(chat_id, text, kb=None):
+    p = {"chat_id": chat_id, "text": text, "parse_mode": "HTML",
+         "disable_web_page_preview": True}
+    if kb:
+        p["reply_markup"] = {"inline_keyboard": kb}
+    return tg("sendMessage", p)
+
+
+def edit(chat_id, message_id, text, kb=None):
+    p = {"chat_id": chat_id, "message_id": message_id, "text": text,
+         "parse_mode": "HTML", "disable_web_page_preview": True}
+    if kb:
+        p["reply_markup"] = {"inline_keyboard": kb}
+    r = tg("editMessageText", p)
+    if not r.get("ok"):
+        # editing a photo message as text fails — send a fresh one instead
+        return send(chat_id, text, kb)
+    return r
+
+
+def answer(cb_id, text=""):
+    tg("answerCallbackQuery", {"callback_query_id": cb_id, "text": text[:200]})
+
+
+def tg_media(chat_id, path, caption, kb=None, method="sendPhoto", field_name="photo"):
+    """Multipart upload for sendPhoto / sendAnimation."""
+    boundary = "----angkor%08x" % int(time.time() * 1000)
+    parts = []
+
+    def field(n, v):
+        parts.append(("--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n"
+                      % (boundary, n, v)).encode("utf-8"))
+
+    field("chat_id", str(chat_id))
+    field("caption", caption)
+    field("parse_mode", "HTML")
+    if kb:
+        markup = kb if isinstance(kb, dict) and "keyboard" in kb else {"inline_keyboard": kb}
+        field("reply_markup", json.dumps(markup))
+
+    ext = os.path.splitext(path)[1].lower()
+    ctype = "image/png" if ext == ".png" else ("image/gif" if ext == ".gif" else "video/mp4")
+    with open(path, "rb") as f:
+        blob = f.read()
+    head = ("--%s\r\nContent-Disposition: form-data; name=\"%s\"; filename=\"media%s\"\r\n"
+            "Content-Type: %s\r\n\r\n" % (boundary, field_name, ext, ctype)).encode()
+    body = b"".join(parts) + head + blob + ("\r\n--%s--\r\n" % boundary).encode()
+
+    req = urllib.request.Request(TG + method, data=body,
+                                 headers={"Content-Type": "multipart/form-data; boundary=" + boundary})
+    try:
+        with urllib.request.urlopen(req, timeout=90, context=CTX) as r:
+            return json.loads(r.read().decode("utf-8", "replace"))
+    except Exception as e:
+        print("[tg] %s: %s" % (method, e))
+        return {"ok": False}
+
+
+def tg_photo(chat_id, path, caption, kb=None):
+    return tg_media(chat_id, path, caption, kb, "sendPhoto", "photo")
+
+
+def tg_anim(chat_id, path, caption, kb=None):
+    return tg_media(chat_id, path, caption, kb, "sendAnimation", "animation")
+
+
+# ============================== PANEL ==============================
+
+def panel_token():
+    env = os.environ.get("PANEL_TOKEN", "").strip()
+    if env:
+        return env
+    with open(PANEL_TOKEN_FILE, encoding="utf-8") as f:
+        return f.read().strip()
+
+
+def panel(path, method="GET", body=None, extra=None):
+    h = {"Authorization": "Bearer " + panel_token(), "Accept": "application/json"}
+    if extra:
+        h.update(extra)
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode()
+        h["Content-Type"] = "application/json"
+    req = urllib.request.Request(PANEL_BASE + path, data=data, headers=h, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=30, context=CTX) as r:
+            return r.status, json.loads(r.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", "replace")
+        try:
+            return e.code, json.loads(raw)
+        except Exception:
+            return e.code, {"success": False, "error": raw[:200]}
+    except Exception as e:
+        return 0, {"success": False, "error": str(e)}
+
+
+def panel_me():
+    return panel("/api/seller/me")[1]
+
+
+def panel_mint(days, note, idem):
+    return panel("/api/seller/create-key", "POST", {"days": days, "note": note},
+                 {"Idempotency-Key": idem})
+
+
+# ============================== ON-CHAIN (USDT) ==============================
+
+def binance_id():
+    return (kv_get("cfg:binance") or os.environ.get("BINANCE_ID")
+            or BINANCE_ID or "").strip()
+
+
+def usdt_addr():
+    return (kv_get("cfg:usdt") or os.environ.get("USDT_ADDRESS")
+            or USDT_ADDRESS or "").strip()
+
+
+def rpc(method, params, timeout=20):
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
+    req = urllib.request.Request(BSC_RPC, data=body, headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout, context=CTX) as r:
+        return json.loads(r.read().decode()).get("result")
+
+
+def usdt_poll():
+    """Credit top-ups that arrived as USDT. Cheap: one eth_getLogs per pass."""
+    addr = usdt_addr()
+    if not addr:
+        return
+    try:
+        latest = int(rpc("eth_blockNumber", []), 16)
+    except Exception as e:
+        print("[usdt] rpc: %s" % e)
+        return
+
+    last = int(kv_get("usdt_block", "0") or 0)
+    if not last:
+        kv_set("usdt_block", str(latest))
+        return
+    if latest <= last:
+        return
+
+    topic = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+    to_topic = "0x" + "0" * 24 + addr.lower().replace("0x", "")
+    try:
+        logs = rpc("eth_getLogs", [{
+            "fromBlock": hex(last + 1),
+            "toBlock": hex(latest),
+            "address": USDT_CONTRACT,
+            "topics": [topic, None, to_topic],
+        }]) or []
+    except Exception as e:
+        print("[usdt] logs: %s" % e)
+        return
+
+    con = db()
+    rows = con.execute("SELECT * FROM topups WHERE status='wait' AND pay_currency='USDT'").fetchall()
+    con.close()
+
+    for lg in logs:
+        try:
+            value = int(lg["data"][:66], 16) / 1e18
+            txid = lg["transactionHash"]
+        except Exception:
+            continue
+        for r in rows:
+            if abs(value - float(r["pay_amount"])) < 0.0001:
+                con = db()
+                cur = con.execute("UPDATE topups SET status='crediting' WHERE id=? AND status='wait'",
+                                  (r["id"],))
+                con.commit()
+                claimed = cur.rowcount == 1
+                con.close()
+                if not claimed:
+                    continue
+                con = db()
+                con.execute("UPDATE topups SET tx_ref=?, updated=? WHERE id=?",
+                            (txid, int(time.time()), r["id"]))
+                con.commit()
+                con.close()
+                if auto_ok("USDT"):
+                    con = db()
+                    cur2 = con.execute("UPDATE topups SET status='credited' WHERE id=? AND status='wait'",
+                                       (r["id"],))
+                    con.commit()
+                    done = cur2.rowcount == 1
+                    con.close()
+                    if done:
+                        credit_balance(r["uid"], r["cents"], "usdt %s" % txid, r["qr_mid"], r["code"])
+                        print("[usdt] auto-credited %s for %s" % (value, r["code"]))
+                        break
+                    continue
+                for a in admins():
+                    send(a, "🪙 <b>USDT payment to approve</b>\n\n"
+                            "User   <code>%d</code>\nAmount <b>%s USDT</b>\n"
+                            "Ref    <code>%s</code>\nTx     <code>%s</code>"
+                            % (r["uid"], r["pay_amount"], html.escape(r["code"]), txid),
+                         [[{"text": "✅ Approve", "callback_data": "tua:%d" % r["id"],
+                            "style": "success"},
+                           {"text": "✖ Reject", "callback_data": "tur:%d" % r["id"],
+                            "style": "danger"}]])
+                print("[usdt] held %s for %s" % (value, r["code"]))
+                break
+
+    kv_set("usdt_block", str(latest))
+
+
+# ============================== STORE ==============================
+
+def db():
+    con = sqlite3.connect(DB_PATH, timeout=15)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA journal_mode=WAL")
+    con.execute("PRAGMA busy_timeout=8000")
+    con.executescript("""
+    CREATE TABLE IF NOT EXISTS users(
+        uid INTEGER PRIMARY KEY,
+        username TEXT,
+        balance INTEGER NOT NULL DEFAULT 0,
+        first_seen INTEGER,
+        last_seen INTEGER
+    );
+    CREATE TABLE IF NOT EXISTS keys(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        uid INTEGER NOT NULL,
+        days INTEGER NOT NULL,
+        key TEXT NOT NULL,
+        cents INTEGER,
+        at INTEGER
+    );
+    CREATE TABLE IF NOT EXISTS topups(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        uid INTEGER NOT NULL,
+        cents INTEGER NOT NULL,
+        pay_khr INTEGER NOT NULL,
+        code TEXT NOT NULL,
+        status TEXT NOT NULL,          -- wait | credited | expired
+        created INTEGER,
+        updated INTEGER
+    );
+    CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);
+    CREATE TABLE IF NOT EXISTS buys(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        uid INTEGER NOT NULL,
+        mi INTEGER NOT NULL,
+        pi INTEGER NOT NULL,
+        cents INTEGER NOT NULL,
+        pay_amount TEXT,
+        pay_currency TEXT,
+        code TEXT,
+        status TEXT,              -- wait | paid | expired
+        qr_mid INTEGER,
+        deadline INTEGER,
+        created INTEGER
+    );
+    CREATE TABLE IF NOT EXISTS stock(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        days INTEGER NOT NULL,
+        mode TEXT NOT NULL,
+        key TEXT NOT NULL UNIQUE,
+        added INTEGER,
+        used INTEGER DEFAULT 0,
+        used_at INTEGER,
+        uid INTEGER
+    );
+    CREATE TABLE IF NOT EXISTS txids(
+        tx_id TEXT PRIMARY KEY,
+        source TEXT,
+        amount TEXT,
+        at INTEGER
+    );
+    CREATE TABLE IF NOT EXISTS payments(
+        chat_id INTEGER NOT NULL,
+        msg_id INTEGER NOT NULL,
+        at INTEGER,
+        PRIMARY KEY(chat_id, msg_id)
+    );
+    """)
+    cols = [r[1] for r in con.execute("PRAGMA table_info(users)")]
+    if "balance" not in cols:
+        con.execute("ALTER TABLE users ADD COLUMN balance INTEGER NOT NULL DEFAULT 0")
+    if "first_name" not in cols:
+        con.execute("ALTER TABLE users ADD COLUMN first_name TEXT")
+    tcols = [r[1] for r in con.execute("PRAGMA table_info(topups)")]
+    if "pay_amount" not in tcols:
+        con.execute("ALTER TABLE topups ADD COLUMN pay_amount TEXT")
+    if "pay_currency" not in tcols:
+        con.execute("ALTER TABLE topups ADD COLUMN pay_currency TEXT")
+    if "tx_ref" not in tcols:
+        con.execute("ALTER TABLE topups ADD COLUMN tx_ref TEXT")
+    kcols = [r[1] for r in con.execute("PRAGMA table_info(keys)")]
+    if "mode" not in kcols:
+        con.execute("ALTER TABLE keys ADD COLUMN mode TEXT")
+        con.commit()
+    tcols = [r[1] for r in con.execute("PRAGMA table_info(topups)")]
+    for name, decl in (("qr_mid", "INTEGER"), ("qr_fid", "TEXT"),
+                       ("deadline", "INTEGER"), ("next_tick", "INTEGER")):
+        if name not in tcols:
+            con.execute("ALTER TABLE topups ADD COLUMN %s %s" % (name, decl))
+    con.commit()
+    return con
+
+
+_KV_CACHE = {}
+
+
+def kv_get(k, default=None):
+    if k in _KV_CACHE:
+        v = _KV_CACHE[k]
+        return default if v is None else v
+    con = db()
+    r = con.execute("SELECT v FROM kv WHERE k=?", (k,)).fetchone()
+    con.close()
+    v = r["v"] if r else None
+    _KV_CACHE[k] = v
+    return default if v is None else v
+
+
+def kv_set(k, v):
+    con = db()
+    con.execute("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=?", (k, v, v))
+    con.commit()
+    con.close()
+    _KV_CACHE[k] = v
+
+
+def user(con, uid, username=None, first_name=None):
+    con.execute("INSERT INTO users(uid,username,balance,first_seen,last_seen,first_name) "
+                "VALUES(?,?,0,?,?,?) ON CONFLICT(uid) DO UPDATE SET "
+                "last_seen=?, username=COALESCE(?,username), "
+                "first_name=COALESCE(?,first_name)",
+                (uid, username, int(time.time()), int(time.time()), first_name,
+                 int(time.time()), username, first_name))
+    con.commit()
+    return con.execute("SELECT * FROM users WHERE uid=?", (uid,)).fetchone()
+
+
+def balance(uid):
+    con = db()
+    r = con.execute("SELECT balance FROM users WHERE uid=?", (uid,)).fetchone()
+    con.close()
+    return r["balance"] if r else 0
+
+
+def money(cents):
+    return "$%d.%02d" % (cents // 100, cents % 100)
+
+
+# ============================== PAYMENT MATCHING ==============================
+
+def norm_amount(text):
+    if text is None:
+        return None, None
+    s = str(text)
+    m = re.search(r"(?i)\b(usd|khr)\b\s*[:]?\s*([0-9][0-9,]*\.?[0-9]*)", s)
+    if m:
+        return m.group(1).upper(), m.group(2).replace(",", "")
+    m = re.search(r"(?i)([0-9][0-9,]*\.?[0-9]*)\s*(usd|khr|riel|៛)", s)
+    if m:
+        return ("USD" if m.group(2).upper() == "USD" else "KHR"), m.group(1).replace(",", "")
+    m = re.search(r"\$\s*([0-9][0-9,]*\.?[0-9]*)", s)
+    if m:
+        return "USD", m.group(1).replace(",", "")
+    m = re.search(r"([0-9][0-9,]{2,})", s)
+    if m:
+        return "KHR", m.group(1).replace(",", "")
+    return None, None
+
+
+def topup_amount(cents, code):
+    base = int(round(cents / 100.0 * KHR_RATE))
+    n = int(code[1:])
+    return base + (n % 9) + 1
+
+
+def topup_payable(cents, code, bump=0):
+    """(amount string, currency) the buyer must send for this top-up.
+    Small tail by default; it grows one cent at a time only on a clash."""
+    n = int(code[1:])
+    tail = ((n % 9) + 1 + bump)
+    tail = ((tail - 1) % 99) + 1
+    if QR_CURRENCY.upper() == "USD":
+        return "%.2f" % (cents / 100.0 + tail / 100.0), "USD"
+    base = int(round(cents / 100.0 * KHR_RATE))
+    return str(base + tail), "KHR"
+
+
+def free_amount(cents, code):
+    """Pick a figure that no other open top-up is already waiting on."""
+    con = db()
+    taken = {r["pay_amount"] for r in
+             con.execute("SELECT pay_amount FROM topups WHERE status='wait'")}
+    con.close()
+    for bump in range(0, 99):
+        amount, cur = topup_payable(cents, code, bump)
+        if amount not in taken:
+            return amount, cur
+    return topup_payable(cents, code)
+
+
+def expire_topups():
+    cutoff = int(time.time()) - TOPUP_TTL
+    con = db()
+    con.execute("UPDATE topups SET status='expired', updated=? WHERE status='wait' AND created<?",
+                (int(time.time()), cutoff))
+    con.commit()
+    con.close()
+
+
+def credit_balance(uid, cents, note, qr_mid=None, code=None):
+    """Add the money, clear the QR screen, show the new balance."""
+    con = db()
+    con.execute("UPDATE users SET balance=balance+?, last_seen=? WHERE uid=?",
+                (cents, int(time.time()), uid))
+    con.commit()
+    con.close()
+
+    if qr_mid:
+        tg("deleteMessage", {"chat_id": uid, "message_id": int(qr_mid)})
+
+    text = ("✅ <b>Top up confirmed</b>\n\n"
+            "Added     <b>+%s</b>\nBalance   <b>%s</b>"
+            % (money(cents), money(balance(uid))))
+    if code:
+        text += "\nRef       <code>%s</code>" % code
+
+    r = tg("sendMessage", {"chat_id": uid, "text": text, "parse_mode": "HTML",
+                           "reply_markup": kb_menu(uid)})
+    if r.get("ok"):
+        try:
+            ui_save(uid, r["result"]["message_id"])
+        except Exception:
+            pass
+
+    for a in admins():
+        send(a, "💰 %s credited to <code>%d</code> (%s)"
+             % (money(cents), uid, html.escape(str(note)[:60])))
+
+
+def handle_payment(payload, ref=None):
+    raw = payload if isinstance(payload, str) else json.dumps(payload)
+    amount = currency = None
+    if isinstance(payload, dict):
+        amount = payload.get("amount")
+        currency = (payload.get("currency") or "").upper() or None
+        ref = ref or payload.get("ref")
+    if amount is None:
+        currency, amount = norm_amount(raw)
+    if amount is None:
+        return {"ok": False, "error": "no_amount"}
+
+    expire_topups()
+    con = db()
+    rows = con.execute("SELECT * FROM topups WHERE status='wait' ORDER BY id ASC").fetchall()
+    hit = None
+    for r in rows:
+        got = r["pay_amount"] or (str(r["pay_khr"]) if r["pay_khr"] else None)
+        cur = (r["pay_currency"] or "KHR").upper()
+        if got is None:
+            continue
+        if currency and currency != cur:
+            continue
+        try:
+            if abs(float(got) - float(amount)) < 0.005:
+                hit = r
+                break
+        except ValueError:
+            if str(got) == str(amount):
+                hit = r
+                break
+    if not hit:
+        con.close()
+        # is it a QR purchase?
+        con = db()
+        brows = con.execute("SELECT * FROM buys WHERE status='wait' ORDER BY id ASC").fetchall()
+        bhit = None
+        for r in brows:
+            try:
+                if ((currency or r["pay_currency"]) == r["pay_currency"]
+                        and abs(float(r["pay_amount"]) - float(amount)) < 0.005):
+                    bhit = r
+                    break
+            except Exception:
+                continue
+        if bhit:
+            cur2 = con.execute("UPDATE buys SET status='paid' WHERE id=? AND status='wait'",
+                               (bhit["id"],))
+            con.commit()
+            claimed = cur2.rowcount == 1
+            con.close()
+            if not claimed:
+                return {"ok": False, "error": "already_paid", "code": bhit["code"]}
+            ok, key = deliver_buy(bhit)
+            return {"ok": bool(ok), "buy": bhit["code"], "delivered": bool(ok),
+                    "key": key if ok else None}
+
+        con.close()
+        for a in admins():
+            send(a, "Payment with no top-up: <b>%s %s</b>\n%s"
+                 % (html.escape(str(amount)), html.escape(str(currency)), html.escape(raw[:250])))
+        return {"ok": False, "error": "no_order"}
+
+    if not auto_ok("ABA"):
+        con = db()
+        cur = con.execute("UPDATE topups SET status='review', updated=? "
+                          "WHERE id=? AND status='wait'", (int(time.time()), hit["id"]))
+        con.commit()
+        held = cur.rowcount == 1
+        con.close()
+        if not held:
+            return {"ok": False, "error": "already_handled", "code": hit["code"]}
+        for a in admins():
+            send(a, "🔔 <b>Payment to approve</b>\n\n"
+                    "User   <code>%d</code>\nAmount <b>%s</b>\nRef    <code>%s</code>\n%s"
+                    % (hit["uid"], html.escape(hit["pay_amount"]), html.escape(hit["code"]),
+                       html.escape(str(ref or "")[:60])),
+                 [[{"text": "✅ Approve", "callback_data": "tua:%d" % hit["id"], "style": "success"},
+                   {"text": "✖ Reject", "callback_data": "tur:%d" % hit["id"], "style": "danger"}]])
+        return {"ok": True, "held": hit["code"], "uid": hit["uid"]}
+
+    con = db()
+    cur = con.execute("UPDATE topups SET status='credited', updated=? "
+                      "WHERE id=? AND status='wait'", (int(time.time()), hit["id"]))
+    con.commit()
+    claimed = cur.rowcount == 1
+    con.close()
+    if not claimed:
+        for a in admins():
+            send(a, "⚠️ Duplicate payment for <code>%s</code> — ignored." % html.escape(hit["code"]))
+        return {"ok": False, "error": "already_credited", "code": hit["code"]}
+    credit_balance(hit["uid"], hit["cents"], "topup %s ref %s" % (hit["code"], ref),
+                   hit["qr_mid"], hit["code"])
+    return {"ok": True, "credited": hit["cents"], "uid": hit["uid"], "code": hit["code"]}
+
+
+# ============================== WEBHOOK ==============================
+
+HOOK_HITS = {}
+
+
+def hook_allowed(ip):
+    """30 calls a minute per address — enough for a bank SMS feed, not for a flood."""
+    now = time.time()
+    bucket = HOOK_HITS.setdefault(ip, [])
+    bucket[:] = [t for t in bucket if now - t < 60]
+    if len(bucket) >= 30:
+        return False
+    bucket.append(now)
+    return True
+
+
+class Hook(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        return
+
+    def _r(self, obj):
+        b = json.dumps(obj).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+    def do_GET(self):
+        if self.path in ("/", "/healthz", "/ping"):
+            body = b"Bot is alive!" if self.path == "/ping" else b"ok"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        if WEBHOOK_SECRET and (q.get("key") or [""])[0] != WEBHOOK_SECRET:
+            self._r({"ok": False, "error": "bad_key"})
+            return
+        self._r({"ok": True, "waiting": waiting(), "uptime": int(time.time() - START_TS)})
+
+    def do_POST(self):
+        q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        if WEBHOOK_SECRET and (q.get("key") or [""])[0] != WEBHOOK_SECRET:
+            self._r({"ok": False, "error": "bad_key"})
+            return
+        ip = self.client_address[0]
+        if not hook_allowed(ip):
+            self._r({"ok": False, "error": "rate_limited"})
+            return
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > 4096:
+            self._r({"ok": False, "error": "too_big"})
+            return
+        raw = self.rfile.read(n).decode("utf-8", "replace") if n else ""
+        payload = raw
+        try:
+            payload = json.loads(raw)
+        except Exception:
+            pass
+        try:
+            res = handle_payment(payload, (q.get("ref") or [None])[0])
+        except Exception as e:
+            res = {"ok": False, "error": str(e)}
+        self._r(res)
+
+
+def waiting():
+    con = db()
+    n = con.execute("SELECT COUNT(*) c FROM topups WHERE status='wait'").fetchone()["c"]
+    con.close()
+    return n
+
+
+def tg_document(chat_id, path, caption=""):
+    boundary = "----angkor%08x" % int(time.time() * 1000)
+    parts = []
+
+    def field(n, v):
+        parts.append(("--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n"
+                      % (boundary, n, v)).encode("utf-8"))
+
+    field("chat_id", str(chat_id))
+    field("caption", caption)
+    with open(path, "rb") as f:
+        blob = f.read()
+    head = ("--%s\r\nContent-Disposition: form-data; name=\"document\"; filename=\"%s\"\r\n"
+            "Content-Type: application/octet-stream\r\n\r\n"
+            % (boundary, os.path.basename(path))).encode()
+    body = b"".join(parts) + head + blob + ("\r\n--%s--\r\n" % boundary).encode()
+    req = urllib.request.Request(TG + "sendDocument", data=body,
+                                 headers={"Content-Type": "multipart/form-data; boundary=" + boundary})
+    try:
+        with urllib.request.urlopen(req, timeout=120, context=CTX) as r:
+            return json.loads(r.read().decode())
+    except Exception as e:
+        print("[tg] sendDocument: %s" % e)
+        return {"ok": False}
+
+
+def db_snapshot(path):
+    """A consistent copy, safe while the bot is writing."""
+    con = db()
+    dst = sqlite3.connect(path)
+    with dst:
+        con.backup(dst)
+    dst.close()
+    con.close()
+    return path
+
+
+def restore_db(msg):
+    """Admin sends shop.db with caption /restore — replace and restart."""
+    uid = msg["from"]["id"]
+    doc = msg["document"]
+    r = tg("getFile", {"file_id": doc["file_id"]})
+    if not r.get("ok"):
+        send(uid, "restore: cannot fetch file")
+        return True
+    path = r["result"]["file_path"]
+    url = "https://api.telegram.org/file/bot%s/%s" % (BOT_TOKEN, path)
+    tmp = os.path.join(os.path.dirname(os.path.abspath(__file__)), "shop_restore.db")
+    try:
+        with urllib.request.urlopen(url, timeout=120, context=CTX) as x:
+            data = x.read()
+        if not data.startswith(b"SQLite format 3"):
+            send(uid, "restore: that file is not a database")
+            return True
+        with open(tmp, "wb") as f:
+            f.write(data)
+        # sanity: must open and have our tables
+        chk = sqlite3.connect(tmp)
+        chk.execute("SELECT COUNT(*) FROM users").fetchone()
+        chk.close()
+    except Exception as e:
+        send(uid, "restore failed: %s" % e)
+        return True
+
+    target = DB_PATH
+    try:
+        os.replace(tmp, target)
+    except Exception as e:
+        send(uid, "restore write failed: %s" % e)
+        return True
+    send(uid, "✅ database restored — restarting")
+    time.sleep(1)
+    os._exit(0)
+
+
+def backup_loop():
+    """Render/Koyeb disks are wiped on redeploy — keep a copy in Telegram."""
+    while True:
+        try:
+            time.sleep(1800)
+            tmp = os.path.join(os.path.dirname(os.path.abspath(__file__)), "shop_backup.db")
+            db_snapshot(tmp)
+            size = os.path.getsize(tmp)
+            for a in admins():
+                tg_document(a, tmp, "💾 shop.db backup · %s · %.0f KB"
+                            % (time.strftime("%Y-%m-%d %H:%M"), size / 1024))
+            os.remove(tmp)
+        except Exception as e:
+            print("[backup] %s" % e)
+
+
+def start_webhook():
+    srv = ThreadingHTTPServer(("0.0.0.0", WEBHOOK_PORT), Hook)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    print("[*] webhook on :%d  (secret in WEBHOOK_SECRET.txt)" % WEBHOOK_PORT)
+
+
+# ============================== UI ==============================
+
+def esc(s):
+    return html.escape(str(s), quote=False)
+
+
+def ui_save(uid, mid):
+    try:
+        kv_set("ui:%d" % uid, str(mid))
+    except Exception:
+        pass
+
+
+def ui_clear(uid, keep=None):
+    """Delete the last screen this bot put in front of the user."""
+    try:
+        old = kv_get("ui:%d" % uid)
+        if old and str(old) != str(keep or ""):
+            r = tg("deleteMessage", {"chat_id": uid, "message_id": int(old)})
+            if not r.get("ok"):
+                print("[ui] delete %s failed: %s" % (old, r.get("description")))
+    except Exception as e:
+        print("[ui] clear: %s" % e)
+
+
+def show(uid, mid, text, kb):
+    """One screen at a time: edit in place, and if that is impossible
+    (the old message was a photo) delete it and post the new one."""
+    p = {"chat_id": uid, "message_id": mid, "text": text, "parse_mode": "HTML",
+         "disable_web_page_preview": True}
+    if kb:
+        p["reply_markup"] = {"inline_keyboard": kb}
+    r = tg("editMessageText", p)
+    if r.get("ok"):
+        ui_save(uid, mid)
+        return r
+    ui_clear(uid, keep=None)
+    r = send(uid, text, kb)
+    if r.get("ok"):
+        try:
+            ui_save(uid, r["result"]["message_id"])
+        except Exception:
+            pass
+    return r
+
+
+def show_photo(uid, mid, path, text, kb):
+    ui_clear(uid, keep=None)
+    r = tg_photo(uid, path, text, kb)
+    if r.get("ok"):
+        try:
+            ui_save(uid, r["result"]["message_id"])
+        except Exception:
+            pass
+        return r
+    return show(uid, mid, text, kb)
+
+
+def show_banner(uid, mid, text, kb):
+    """Menu screen: banner photo/gif + caption + buttons, one message only."""
+    anim = BANNER_FILE.lower().endswith((".gif", ".mp4"))
+    key = "banner_anim_id" if anim else "banner_file_id"
+    method = "sendAnimation" if anim else "sendPhoto"
+    field_name = "animation" if anim else "photo"
+
+    fid = kv_get(key)
+    ui_clear(uid, keep=None)
+
+    if fid:
+        r = tg(method, {"chat_id": uid, field_name: fid, "caption": text,
+                        "parse_mode": "HTML",
+                        "reply_markup": {"inline_keyboard": kb}})
+    elif os.path.exists(BANNER_FILE):
+        r = tg_media(uid, BANNER_FILE, text, kb, method, field_name)
+        if r.get("ok"):
+            try:
+                res = r["result"]
+                got = res.get("animation", {}).get("file_id") or res["photo"][-1]["file_id"]
+                kv_set(key, got)
+            except Exception:
+                pass
+    else:
+        r = {"ok": False}
+
+    if r.get("ok"):
+        try:
+            ui_save(uid, r["result"]["message_id"])
+        except Exception:
+            pass
+        return r
+    return show(uid, mid, text, kb)
+
+
+def _lang(uid):
+    table()
+    return lang_of(uid) if uid else "en"
+
+
+def kb_menu(uid=None):
+    L = _lang(uid)
+    tbl = T.get(L, T["en"])
+    return {
+        "keyboard": [
+            [mb(uid, "buy", "success"), mb(uid, "topup", "primary")],
+            [mb(uid, "orders", "primary"), mb(uid, "balance", "primary")],
+            [mb(uid, "contact", "danger"), mb(uid, "lang", "primary")],
+            [mb(uid, "menu", "success")],
+        ],
+        "resize_keyboard": True, "is_persistent": True,
+        "input_field_placeholder": "👇",
+    }
+
+
+def kb_topup(uid=None):
+    L = _lang(uid)
+    tbl = T.get(L, T["en"])
+    rows = [{"text": "💵 %s" % money(c), "style": "success"} for c in TOPUPS]
+    extra = []
+    if binance_id():
+        extra.append([{"text": "🟡 Binance Pay", "style": "primary"}])
+    if usdt_addr():
+        extra.append([{"text": "🪙 USDT (BEP20)", "style": "success"}])
+    return {
+        "keyboard": [rows[:2], rows[2:]] + extra + [[mb(uid, "back", "danger")]],
+        "resize_keyboard": True, "is_persistent": True,
+        "input_field_placeholder": tbl["topup"],
+    }
+
+
+def kb_modes(uid=None):
+    L = _lang(uid)
+    tbl = T.get(L, T["en"])
+    return {
+        "keyboard": [[{"text": m["label"], "style": "success"} for m in MODES],
+                     [mb(uid, "back", "danger")]],
+        "resize_keyboard": True, "is_persistent": True,
+        "input_field_placeholder": tbl["buy"],
+    }
+
+
+def plans_for(mi):
+    """PLANS with the price that belongs to this product."""
+    cents = MODES[mi].get("cents") if 0 <= mi < len(MODES) else None
+    out = []
+    for i, p in enumerate(PLANS):
+        q = dict(p)
+        if cents and i < len(cents) and cents[i]:
+            q["cents"] = cents[i]
+        out.append(q)
+    return out
+
+
+def kb_plans(uid=None, mi=0):
+    L = _lang(uid)
+    tbl = T.get(L, T["en"])
+    marks = ["⏱️", "⚡", "🔥", "👑", "💎", "🏆"]
+    rows = [{"text": "%s %s — %s" % (marks[i % len(marks)], p["label"], money(p["cents"])),
+             "style": "primary"} for i, p in enumerate(plans_for(mi))]
+    return {
+        "keyboard": [rows[:2], rows[2:], [mb(uid, "back", "danger")]],
+        "resize_keyboard": True, "is_persistent": True,
+        "input_field_placeholder": tbl["choose_duration"],
+    }
+
+
+def state_of(uid):
+    return kv_get("state:%d" % uid, "menu") or "menu"
+
+
+def set_state(uid, s):
+    kv_set("state:%d" % uid, s)
+
+
+def push(uid, text, kb):
+    """Change the caption/text of the single bot message in place."""
+    mid = kv_get("ui:%d" % uid)
+    try:
+        mid = int(mid) if mid else None
+    except Exception:
+        mid = None
+    ut = kv_get("utype:%d" % uid, "text")
+
+    if mid and ut == "photo":
+        r = tg("editMessageCaption", {"chat_id": uid, "message_id": mid, "caption": text,
+                                      "parse_mode": "HTML",
+                                      "reply_markup": {"inline_keyboard": kb}})
+        if r.get("ok"):
+            return r
+    if mid:
+        r = tg("editMessageText", {"chat_id": uid, "message_id": mid, "text": text,
+                                   "parse_mode": "HTML",
+                                   "disable_web_page_preview": True,
+                                   "reply_markup": {"inline_keyboard": kb}})
+        if r.get("ok"):
+            kv_set("utype:%d" % uid, "text")
+            return r
+
+    ui_clear(uid, keep=None)
+    ui_clear(uid, keep=None)
+    r = send(uid, text, kb)
+    if r.get("ok"):
+        kv_set("utype:%d" % uid, "text")
+        try:
+            ui_save(uid, r["result"]["message_id"])
+        except Exception:
+            pass
+    return r
+
+
+def pay_choice_kb(mi, pi):
+    return [
+        [{"text": "💳 Pay with balance", "callback_data": "pb:%d:%d" % (mi, pi), "style": "primary"}],
+        [{"text": "📷 Pay by QR", "callback_data": "pq:%d:%d" % (mi, pi), "style": "success"}],
+        [{"text": "⬅ Back", "callback_data": "back:0", "style": "danger"}],
+    ]
+
+
+def pay_choice_text(uid, mi, pi):
+    m = MODES[mi]
+    p = plans_for(mi)[pi]
+    return ("🎮 <b>%s</b> · %s\n\n"
+            "Price     <b>%s</b>\n"
+            "💼 Balance <b>%s</b>\n\n"
+            "How do you want to pay?"
+            % (m["label"], p["label"], money(p["cents"]), money(balance(uid))))
+
+
+def start_buy_qr(uid, mi, pi):
+    """Charge by QR: a pending purchase that mints itself when the money lands."""
+    p = plans_for(mi)[pi]
+    con = db()
+    con.execute("UPDATE buys SET status='expired' WHERE uid=? AND status='wait'", (uid,))
+    n = con.execute("SELECT COUNT(*) c FROM buys").fetchone()["c"] + 1
+    code = "B%04d" % n
+    # a purchase is charged at the exact price — the tail belongs to top-ups only
+    if QR_CURRENCY.upper() == "USD":
+        amount, cur = "%.2f" % (p["cents"] / 100.0), "USD"
+    else:
+        amount, cur = str(int(round(p["cents"] / 100.0 * KHR_RATE))), "KHR"
+    con.execute("INSERT INTO buys(uid,mi,pi,cents,pay_amount,pay_currency,code,status,deadline,created) "
+                "VALUES(?,?,?,?,?,?,?,'wait',?,?)",
+                (uid, mi, pi, p["cents"], amount, cur, code,
+                 int(time.time()) + TOPUP_TTL, int(time.time())))
+    con.commit()
+    con.close()
+
+    png = make_qr(code, amount, cur) if STATIC_KHQR else None
+    text = ("🎮 <b>%s</b> · %s\n\n"
+            "Pay        <b>%s %s</b>\n"
+            "Price      <b>%s</b>\n"
+            "Ref        <code>%s</code>\n\n"
+            "The key arrives here automatically."
+            % (MODES[mi]["label"], p["label"], amount, cur, money(p["cents"]), code))
+    if png:
+        ui_clear(uid, keep=None)
+        r = tg_photo(uid, png, text)
+        try:
+            os.remove(png)
+        except Exception:
+            pass
+        if r.get("ok"):
+            try:
+                ui_save(uid, r["result"]["message_id"])
+                con = db()
+                con.execute("UPDATE buys SET qr_mid=? WHERE code=?",
+                            (r["result"]["message_id"], code))
+                con.commit()
+                con.close()
+            except Exception:
+                pass
+            return
+    replace(uid, text, kb_menu(uid))
+
+
+def deliver_buy(buy):
+    """The money for a QR purchase landed — mint it."""
+    ok, msg, key = do_purchase(buy["uid"], buy["mi"], buy["pi"],
+                                charge=False, verified=True)
+    if not ok:
+        for a in admins():
+            send(a, "⚠️ Paid but mint failed: <code>%s</code> — %s"
+                 % (html.escape(buy["code"]), html.escape(str(msg)[:120])))
+        return False, msg
+
+    con = db()
+    con.execute("UPDATE buys SET status='paid' WHERE id=?", (buy["id"],))
+    con.commit()
+    con.close()
+
+    if buy["qr_mid"]:
+        tg("deleteMessage", {"chat_id": buy["uid"], "message_id": int(buy["qr_mid"])})
+
+    replace_inline(buy["uid"], msg, [
+        [{"text": "📋 Copy key", "copy_text": {"text": key}, "style": "success"}],
+        [{"text": "🛒 Buy another", "callback_data": "buy", "style": "primary"}],
+    ])
+    return True, key
+
+
+def key_screen(uid, key, mode_label, days, wallet_cents, order_no=None, price_cents=None):
+    """The delivery card. One place, so the preview matches the real thing."""
+    plan_line = "🎮 <b>%s</b> · %d days" % (mode_label, days)
+    if price_cents:
+        plan_line += " — %s" % money(price_cents)
+    lines = ["✅ <b>Key ready</b>", "", plan_line,
+             "🔑 <code>%s</code>" % esc(key), "",
+             "💼 %s" % money(wallet_cents)]
+    if order_no:
+        lines.append("🧾 #%s" % esc(order_no))
+    lines += ["", "⏳ The timer starts when you activate it.",
+              tr(uid, "copy_hint")]
+    return "\n".join(lines)
+
+
+def stock_add(days, mode, key):
+    con = db()
+    try:
+        con.execute("INSERT OR IGNORE INTO stock(days,mode,key,added) VALUES(?,?,?,?)",
+                    (days, mode, key.strip(), int(time.time())))
+        con.commit()
+        ok = True
+    except Exception as e:
+        print("[stock] %s" % e)
+        ok = False
+    con.close()
+    return ok
+
+
+def take_stock(days, mode):
+    """A pre-made key of this plan, or None."""
+    con = db()
+    r = con.execute("SELECT * FROM stock WHERE days=? AND mode=? AND used=0 "
+                    "ORDER BY id ASC LIMIT 1", (days, mode)).fetchone()
+    con.close()
+    return r
+
+
+def mark_stock_used(sid, uid):
+    con = db()
+    con.execute("UPDATE stock SET used=1, used_at=?, uid=? WHERE id=?",
+                (int(time.time()), uid, sid))
+    con.commit()
+    con.close()
+
+
+def stock_count(days=None, mode=None):
+    con = db()
+    if days is None:
+        n = con.execute("SELECT COUNT(*) c FROM stock WHERE used=0").fetchone()["c"]
+    else:
+        n = con.execute("SELECT COUNT(*) c FROM stock WHERE used=0 AND days=? AND mode=?",
+                        (days, mode)).fetchone()["c"]
+    con.close()
+    return n
+
+
+def do_purchase(uid, mi, pi, charge=True, verified=False):
+    """Mint for this plan.
+
+    charge=True  -> paid from the wallet (the wallet only holds approved money)
+    charge=False -> the caller must pass verified=True, which only
+                    deliver_buy() does after the payment matched and was
+                    approved. Nothing else may mint.
+    """
+    if not charge and not verified:
+        return False, "Refused: payment not verified.", None
+
+    mode = MODES[mi]
+    p = plans_for(mi)[pi]
+
+    if charge:
+        if balance(uid) < p["cents"]:
+            return False, "Not enough balance. Top up first.", None
+        con = db()
+        try:
+            cur = con.execute("UPDATE users SET balance=balance-? WHERE uid=? AND balance>=?",
+                              (p["cents"], uid, p["cents"]))
+            con.commit()
+            ok = cur.rowcount == 1
+        except Exception as e:
+            con.rollback()
+            ok = False
+            print("[buy] %s" % e)
+        finally:
+            con.close()
+        if not ok:
+            return False, "Not enough balance. Top up first.", None
+
+    ready = take_stock(p["days"], mode["label"])
+    if ready:
+        key = ready["key"]
+        mark_stock_used(ready["id"], uid)
+        con = db()
+        con.execute("INSERT INTO keys(uid,days,key,cents,at,mode) VALUES(?,?,?,?,?,?)",
+                    (uid, p["days"], key, p["cents"], int(time.time()), mode["label"]))
+        con.commit()
+        con.close()
+        for a in admins():
+            send(a, "📦 From stock: %s to <code>%d</code> (0 credits)"
+                 % (money(p["cents"]), uid))
+        return True, key_screen(uid, key, mode["label"], p["days"], balance(uid),
+                                "K%04d" % (int(time.time()) % 10000), p["cents"]), key
+
+    st, body = panel_mint(p["days"], "tg:%d:%s" % (uid, mode["key"]),
+                          "tg-%d-%d" % (uid, int(time.time() * 1000)))
+    if not (body.get("success") and body.get("key")):
+        if charge:
+            con = db()
+            con.execute("UPDATE users SET balance=balance+? WHERE uid=?", (p["cents"], uid))
+            con.commit()
+            con.close()
+        err = body.get("error") or body.get("message") or "unknown"
+        for a in admins():
+            send(a, "Mint failed for <code>%d</code>: %s" % (uid, esc(str(err))))
+        return False, "Mint failed, balance refunded.\n%s" % esc(err), None
+
+    key = body["key"].get("license_key") or body["key"].get("key")
+    con = db()
+    con.execute("INSERT INTO keys(uid,days,key,cents,at,mode) VALUES(?,?,?,?,?,?)",
+                (uid, p["days"], key, p["cents"], int(time.time()), mode["label"]))
+    con.commit()
+    con.close()
+
+    for a in admins():
+        send(a, "Sold %s %s to <code>%d</code>" % (money(p["cents"]), mode["label"], uid))
+    return True, key_screen(uid, key, mode["label"], p["days"], balance(uid),
+                            "K%04d" % (int(time.time()) % 10000), p["cents"]), key
+
+
+def action_of(uid, t):
+    """Match the pressed label on its text, ignoring whichever emoji is set."""
+    core = split_emoji(t.strip())[1].strip().lower()
+    for key in EMOJI_KEYS + ["menu", "back"]:
+        if core == core_text(uid, key).strip().lower():
+            return key
+    if "⬅" in t or "🏠" in t:
+        return "menu"
+    return None
+
+
+def handle_reply(uid, text):
+    """Every press on the bottom keyboard lands here. One message, one screen."""
+    st = state_of(uid)
+    t = text.strip()
+    act = action_of(uid, t)
+
+    if act in ("menu", "back"):
+        set_state(uid, "menu")
+        replace(uid, home_text(uid), kb_menu(uid))
+        return True
+
+    if act == "buy":
+        set_state(uid, "modes")
+        replace(uid, tr(uid, "choose_product"), kb_modes(uid))
+        return True
+
+    if act == "topup":
+        set_state(uid, "topup")
+        replace(uid, tr(uid, "choose_amount"), kb_topup(uid))
+        return True
+
+    if act == "lang":
+        set_state(uid, "menu")
+        replace_inline(uid, tr(uid, "lang_title"), lang_kb())
+        return True
+
+    if act == "orders" or (st == "menu" and "📦" in t):
+        con = db()
+        rows = con.execute("SELECT days,key,mode FROM keys WHERE uid=? ORDER BY id DESC LIMIT 10",
+                           (uid,)).fetchall()
+        con.close()
+        if not rows:
+            replace(uid, tr(uid, "no_orders"), kb_menu(uid))
+        else:
+            out = [tr(uid, "my_orders"), ""]
+            for r in rows:
+                out.append("<code>%s</code>\n   %dd · %s"
+                           % (esc(r["key"]), r["days"], esc(r["mode"] or "-")))
+            replace(uid, "\n".join(out), kb_menu(uid))
+        return True
+
+    if act == "balance":
+        con = db()
+        r = user(con, uid)
+        spent = con.execute("SELECT COALESCE(SUM(cents),0) s FROM keys WHERE uid=?",
+                            (uid,)).fetchone()["s"]
+        con.close()
+        replace(uid, tr(uid, "wallet", money(r["balance"]), money(spent)), kb_menu(uid))
+        return True
+
+    if act == "contact":
+        replace(uid, tr(uid, "contact_title", SUPPORT), kb_menu(uid))
+        return True
+
+    if st == "modes":
+        for i, m in enumerate(MODES):
+            if t == m["label"]:
+                set_state(uid, "plans:%d" % i)
+                replace(uid, "🎮 <b>%s</b>\n\n💳 <b>%s</b>\n\n%s"
+                        % (m["label"], money(balance(uid)), tr(uid, "choose_duration")),
+                        kb_plans(uid, i))
+                return True
+
+    if st.startswith("plans:"):
+        mi = int(st.split(":")[1])
+        for pi, pl in enumerate(plans_for(mi)):
+            if money(pl["cents"]) in t:
+                set_state(uid, "plans:%d" % mi)
+                replace_inline(uid, pay_choice_text(uid, mi, pi), pay_choice_kb(mi, pi))
+                return True
+
+    if st == "topup":
+        for c in TOPUPS:
+            if money(c) in t:
+                start_topup(uid, c)
+                return True
+
+    # unknown press — show the menu again, no clutter
+    set_state(uid, "menu")
+    replace(uid, home_text(uid), kb_menu(uid))
+    return False
+
+def send_reply_menu(uid, text):
+    p = {"chat_id": uid, "text": text, "parse_mode": "HTML",
+         "disable_web_page_preview": True, "reply_markup": kb_menu(uid)}
+    return tg("sendMessage", p)
+
+
+def replace(uid, text, kb, media=None):
+    """One message, always. Delete the previous screen, send the new one with
+    the keyboard it belongs to. Nothing stacks up above."""
+    ui_clear(uid, keep=None)
+
+    if media and os.path.exists(media):
+        r = tg_photo(uid, media, text, kb)
+        if r.get("ok"):
+            try:
+                ui_save(uid, r["result"]["message_id"])
+            except Exception:
+                pass
+            return r
+
+    fid = kv_get("banner_file_id")
+    if fid:
+        r = tg("sendPhoto", {"chat_id": uid, "photo": fid, "caption": text,
+                             "parse_mode": "HTML", "reply_markup": kb})
+        if r.get("ok"):
+            try:
+                ui_save(uid, r["result"]["message_id"])
+            except Exception:
+                pass
+            return r
+
+    r = tg("sendMessage", {"chat_id": uid, "text": text, "parse_mode": "HTML",
+                           "disable_web_page_preview": True, "reply_markup": kb})
+    if r.get("ok"):
+        try:
+            ui_save(uid, r["result"]["message_id"])
+        except Exception:
+            pass
+    return r
+
+
+def replace_inline(uid, text, inline_kb):
+    """Screen with inline buttons under the banner (language picker)."""
+    ui_clear(uid, keep=None)
+    fid = kv_get("banner_file_id")
+    if fid:
+        r = tg("sendPhoto", {"chat_id": uid, "photo": fid, "caption": text,
+                             "parse_mode": "HTML",
+                             "reply_markup": {"inline_keyboard": inline_kb}})
+        if r.get("ok"):
+            try:
+                ui_save(uid, r["result"]["message_id"])
+            except Exception:
+                pass
+            return r
+    r = send(uid, text, inline_kb)
+    if r.get("ok"):
+        try:
+            ui_save(uid, r["result"]["message_id"])
+        except Exception:
+            pass
+    return r
+
+
+def ensure_keyboard(uid, kb, marker="menu"):
+    return
+
+
+def show_banner_reply(uid, text, kb_reply):
+    return replace(uid, text, kb_reply)
+
+
+def open_screen(uid, mid, text, kb):
+    """A screen opened from the reply keyboard: clear the old one, send fresh."""
+    ui_clear(uid, keep=None)
+    r = send(uid, text, kb)
+    if r.get("ok"):
+        try:
+            ui_save(uid, r["result"]["message_id"])
+        except Exception:
+            pass
+    return r
+
+
+def set_commands():
+    tg("setMyCommands", {"commands": [
+        {"command": "start", "description": "Shop menu"},
+        {"command": "mykeys", "description": "My keys"},
+        {"command": "help", "description": "How it works"},
+        {"command": "admin", "description": "Admin panel"},
+    ]})
+
+
+def mode_kb():
+    rows = [[{"text": m["label"], "callback_data": "mode:%d" % i, "style": "success"}]
+            for i, m in enumerate(MODES)]
+    rows.append([{"text": "⬅  Menu", "callback_data": "home", "style": "danger"}])
+    return rows
+
+
+def plans_kb(mode_idx):
+    rows = []
+    for i, p in enumerate(PLANS):
+        rows.append([{"text": "%s — %s" % (p["label"], money(p["cents"])),
+                      "callback_data": "pl:%d:%d" % (mode_idx, i),
+                      "style": "primary"}])
+    rows.append([{"text": "⬅  Back", "callback_data": "buy", "style": "danger"}])
+    return rows
+
+
+def topup_kb():
+    rows = []
+    for i, c in enumerate(TOPUPS):
+        rows.append([{"text": "Top up %s" % money(c), "callback_data": "tu:%d" % i,
+                      "style": "success"}])
+    rows.append([{"text": "⬅  Menu", "callback_data": "home", "style": "danger"}])
+    return rows
+
+
+def home_text(uid):
+    con = db()
+    row = con.execute("SELECT first_name, username FROM users WHERE uid=?", (uid,)).fetchone()
+    sold = con.execute("SELECT COUNT(*) c FROM keys").fetchone()["c"]
+    con.close()
+    name = ""
+    if row:
+        name = row["first_name"] or row["username"] or ""
+    hi = ("👋 <b>%s</b>\n\n" % esc(name)) if name else ""
+    return ("%s💳 <b>%s</b>\n\n"
+            "🟢 Online · %d keys delivered\n"
+            "%s" % (hi, money(balance(uid)), sold, tr(uid, "tagline")))
+
+
+def cb_home(uid, chat_id, mid, cb):
+    answer(cb)
+    show_banner_reply(uid, home_text(uid), kb_menu(uid))
+
+
+def cb_buy(uid, chat_id, mid, cb):
+    answer(cb)
+    show(uid, mid, "<b>Choose mode</b>\n\nPick the one you are installing on.",
+         mode_kb())
+
+
+def cb_mode(uid, chat_id, mid, mi, cb):
+    if not (0 <= mi < len(MODES)):
+        answer(cb, "bad mode")
+        return
+    m = MODES[mi]
+    answer(cb)
+    head = "<b>%s</b>" % m["label"]
+    if m["note"]:
+        head += " · " + m["note"]
+    show(uid, mid,
+         head + "\n💳 Wallet <b>%s</b>\n\nChoose duration." % money(balance(uid)),
+         plans_kb(mi))
+
+
+def cb_plan(uid, chat_id, mid, mi, idx, cb):
+    if not (0 <= mi < len(MODES)) or not (0 <= idx < len(PLANS)):
+        answer(cb, "bad plan")
+        return
+    mode = MODES[mi]
+    p = PLANS[idx]
+    bal = balance(uid)
+    if bal < p["cents"]:
+        answer(cb, "Not enough balance")
+        show(uid, mid,
+             "<b>%s</b> · %s\n\n💳 Wallet <b>%s</b>\nShort <b>%s</b>\n\nTop up first."
+             % (mode["label"], p["label"], money(bal), money(p["cents"] - bal)),
+             [[{"text": "🔝 Top Up", "callback_data": "topup"}],
+              [{"text": "⬅ Menu", "callback_data": "home"}]])
+        return
+
+    con = db()
+    try:
+        cur = con.execute("UPDATE users SET balance=balance-? WHERE uid=? AND balance>=?",
+                          (p["cents"], uid, p["cents"]))
+        con.commit()
+        ok = cur.rowcount == 1
+    except Exception as e:
+        con.rollback()
+        ok = False
+        print("[buy] %s" % e)
+    finally:
+        con.close()
+    if not ok:
+        answer(cb, "Not enough balance")
+        return
+
+    answer(cb, "Minting…")
+    ready = take_stock(p["days"], mode["label"])
+    if ready:
+        key = ready["key"]
+        mark_stock_used(ready["id"], uid)
+        con = db()
+        con.execute("INSERT INTO keys(uid,days,key,cents,at,mode) VALUES(?,?,?,?,?,?)",
+                    (uid, p["days"], key, p["cents"], int(time.time()), mode["label"]))
+        con.commit()
+        con.close()
+        for a in admins():
+            send(a, "📦 From stock: %s to <code>%d</code> (0 credits)"
+                 % (money(p["cents"]), uid))
+        return True, key_screen(uid, key, mode["label"], p["days"], balance(uid),
+                                "K%04d" % (int(time.time()) % 10000), p["cents"]), key
+
+    st, body = panel_mint(p["days"], "tg:%d:%s" % (uid, mode["key"]),
+                          "tg-%d-%d" % (uid, int(time.time() * 1000)))
+    if not (body.get("success") and body.get("key")):
+        if charge:
+            con = db()
+            con.execute("UPDATE users SET balance=balance+? WHERE uid=?", (p["cents"], uid))
+            con.commit()
+            con.close()
+        err = body.get("error") or body.get("message") or "unknown"
+        show(uid, mid, "Mint failed, refunded.\n%s" % esc(err),
+             [[{"text": "⬅ Menu", "callback_data": "home"}]])
+        for a in admins():
+            send(a, "Mint failed for <code>%d</code>: %s" % (uid, esc(str(err))))
+        return
+
+    key = body["key"].get("license_key") or body["key"].get("key")
+    con = db()
+    con.execute("INSERT INTO keys(uid,days,key,cents,at,mode) VALUES(?,?,?,?,?,?)",
+                (uid, p["days"], key, p["cents"], int(time.time()), mode["label"]))
+    con.commit()
+    con.close()
+
+    show(uid, mid,
+         "<b>Key ready</b>\n\n<code>%s</code>\n\n%s · %d day(s)\n💳 Wallet <b>%s</b>"
+         % (esc(key), mode["label"], p["days"], money(balance(uid))),
+         [[{"text": "🔎 My Order", "callback_data": "orders"}],
+          [{"text": "🏠 Menu", "callback_data": "home"}]])
+    for a in admins():
+        send(a, "Sold %s %s to <code>%d</code>"
+             % (money(p["cents"]), mode["label"], uid))
+
+
+def cb_topup(uid, chat_id, mid, cb):
+    answer(cb)
+    show(uid, mid, "<b>Top up</b>\n\nChoose an amount.", topup_kb())
+
+
+def tick_once():
+    """Silently retire QR screens whose window passed. No messages, no churn."""
+    now = int(time.time())
+    con = db()
+    con.execute("UPDATE topups SET status='expired', updated=? "
+                "WHERE status='wait' AND (deadline IS NOT NULL AND deadline<? "
+                "OR deadline IS NULL AND created<?)",
+                (now, now, now - TOPUP_TTL))
+    con.execute("UPDATE buys SET status='expired' WHERE status='wait' "
+                "AND deadline IS NOT NULL AND deadline<?", (now,))
+    con.commit()
+    con.close()
+
+
+def ticker():
+    n = 0
+    while True:
+        time.sleep(10)
+        n += 1
+        try:
+            tick_once()
+            binance_poll()
+            if n % 3 == 0:
+                usdt_poll()
+        except Exception as e:
+            print("[tick] %s" % e)
+
+
+def qr_caption(uid, cents, amount, cur, code):
+    """Pay this, get exactly that."""
+    extra = ""
+    try:
+        if cur == "USD":
+            diff = round(float(amount) - cents / 100.0, 2)
+            if diff > 0:
+                extra = "\n<i>(+%s is a matching code, not credit)</i>" % money(int(round(diff * 100)))
+    except Exception:
+        pass
+    return ("<b>Top up %s</b>\n\n"
+            "Pay        <b>%s %s</b>%s\n"
+            "Credit     <b>%s</b>\n"
+            "Ref        <code>%s</code>\n\n"
+            "%s\n%s"
+            % (money(cents), amount, cur, extra, money(cents), code,
+               tr(uid, "valid", TOPUP_TTL // 60), tr(uid, "auto")))
+
+
+def binance_keys():
+    k = kv_get("cfg:binance_key") or ""
+    sec = kv_get("cfg:binance_secret") or ""
+    return k, sec
+
+
+def _sign(secret, qs):
+    import hmac
+    import hashlib
+    return hmac.new(secret.encode(), qs.encode(), hashlib.sha256).hexdigest()
+
+
+def binance_pay_find(order_id, amount):
+    """Look the order up on Binance Pay. Returns (ok, why)."""
+    key, sec = binance_keys()
+    if not key or not sec:
+        return False, "no_api_keys"
+    try:
+        ts = int(time.time() * 1000)
+        qs = "timestamp=%d&limit=100" % ts
+        sig = _sign(sec, qs)
+        url = ("https://api.binance.com/sapi/v1/pay/transactions?%s&signature=%s" % (qs, sig))
+        req = urllib.request.Request(url, headers={"X-MBX-APIKEY": key})
+        with urllib.request.urlopen(req, timeout=20, context=CTX) as r:
+            data = json.loads(r.read().decode())
+    except Exception as e:
+        return False, "api_error: %s" % e
+
+    rows = data.get("data") if isinstance(data, dict) else None
+    if not rows:
+        return False, "order_not_found"
+    want = "%.2f" % float(amount)
+    for t in rows:
+        oid = str(t.get("orderId") or t.get("transactionId") or "")
+        amt = t.get("amount") or t.get("transactionAmount") or 0
+        if oid == str(order_id):
+            try:
+                paid = "%.2f" % float(amt)
+            except Exception:
+                paid = str(amt)
+            if paid == want:
+                return True, "verified"
+            return False, "amount_mismatch: paid %s, expected %s" % (paid, want)
+    return False, "order_not_found"
+
+
+def bx_sign(secret, qs):
+    import hmac
+    import hashlib
+    return hmac.new(secret.encode(), qs.encode(), hashlib.sha256).hexdigest()
+
+
+def bx_call(method, path, params=None):
+    """Signed Binance call. Keys come from .env or the admin command."""
+    key = os.environ.get("BINANCE_API_KEY") or kv_get("cfg:binance_key") or ""
+    sec = os.environ.get("BINANCE_SECRET_KEY") or kv_get("cfg:binance_secret") or ""
+    if not key or not sec:
+        return None, "no_keys"
+    params = dict(params or {})
+    params["timestamp"] = int(time.time() * 1000)
+    params.setdefault("recvWindow", "10000")
+    qs = urllib.parse.urlencode(params)
+    qs += "&signature=" + bx_sign(sec, qs)
+    url = "https://api.binance.com" + path + "?" + qs
+    data = b"" if method == "POST" else None
+    req = urllib.request.Request(url, data=data, method=method,
+                                 headers={"X-MBX-APIKEY": key})
+    try:
+        with urllib.request.urlopen(req, timeout=20, context=CTX) as r:
+            return json.loads(r.read().decode()), None
+    except urllib.error.HTTPError as e:
+        try:
+            return None, e.read().decode()[:200]
+        except Exception:
+            return None, str(e)
+    except Exception as e:
+        return None, str(e)
+
+
+def tx_seen(tx_id):
+    con = db()
+    r = con.execute("SELECT 1 FROM txids WHERE tx_id=?", (tx_id,)).fetchone()
+    con.close()
+    return bool(r)
+
+
+def tx_mark(tx_id, source, amount):
+    con = db()
+    try:
+        con.execute("INSERT INTO txids(tx_id,source,amount,at) VALUES(?,?,?,?)",
+                    (tx_id, source, amount, int(time.time())))
+        con.commit()
+        ok = True
+    except Exception:
+        ok = False
+    con.close()
+    return ok
+
+
+def match_pending(amount, currency, source):
+    """Find the order this payment belongs to."""
+    con = db()
+    rows = con.execute("SELECT * FROM topups WHERE status IN ('wait','review') "
+                       "AND pay_currency=? ORDER BY id ASC", (currency,)).fetchall()
+    con.close()
+    for r in rows:
+        try:
+            if abs(float(r["pay_amount"]) - float(amount)) < 0.0001:
+                return r
+        except Exception:
+            continue
+    return None
+
+
+def settle(r, amount, tx_id, source, auto):
+    ok = tx_mark(tx_id, source, str(amount))
+    if not ok:
+        print("[bx] duplicate tx %s" % tx_id)
+        return
+    con = db()
+    cur = con.execute("UPDATE topups SET status=?, tx_ref=?, updated=? "
+                      "WHERE id=? AND status IN ('wait','review')",
+                      ("credited" if auto else "review", tx_id, int(time.time()), r["id"]))
+    con.commit()
+    done = cur.rowcount == 1
+    con.close()
+    if not done:
+        return
+    if auto:
+        credit_balance(r["uid"], r["cents"], "%s %s" % (source, tx_id), r["qr_mid"], r["code"])
+    else:
+        for a in admins():
+            send(a, "🔔 <b>%s payment</b>\n\nUser <code>%d</code>\nAmount <b>%s</b>\n"
+                    "Ref <code>%s</code>\nTx <code>%s</code>"
+                 % (source, r["uid"], amount, html.escape(r["code"]), html.escape(tx_id)),
+                 [[{"text": "✅ Approve", "callback_data": "tua:%d" % r["id"], "style": "success"},
+                   {"text": "✖ Reject", "callback_data": "tur:%d" % r["id"], "style": "danger"}]])
+    print("[bx] %s %s -> %s" % (source, amount, r["code"]))
+
+
+def binance_poll():
+    """Every 10s: Binance Pay orders and USDT deposits."""
+    # 1) Binance Pay
+    data, err = bx_call("POST", "/sapi/v1/pay/transactions",
+                        {"limit": 50, "startTime": int((time.time() - 86400) * 1000)})
+    if data is not None:
+        rows = data.get("data") if isinstance(data, dict) else data
+        for t in (rows or []):
+            try:
+                if str(t.get("orderType", "")).lower() not in ("", "pay"):
+                    continue
+                tx = str(t.get("orderId") or t.get("transactionId") or "")
+                amt = float(t.get("amount") or t.get("transactionAmount") or 0)
+                st = str(t.get("status") or t.get("transactionStatus") or "")
+                if not tx or amt <= 0:
+                    continue
+                if st and st.upper() not in ("SUCCESS", "COMPLETED", "PAID", "2"):
+                    continue
+                if tx_seen(tx):
+                    continue
+                r = match_pending(amt, "BINANCE", "BINANCE")
+                if not r:
+                    r = match_pending(amt, "USDT", "BINANCE")
+                if r:
+                    settle(r, amt, tx, "BINANCE", auto_ok("BINANCE"))
+            except Exception as e:
+                print("[bx] pay row: %s" % e)
+
+    # 2) USDT deposits (BEP20 / TRC20 / whatever arrives)
+    data, err = bx_call("GET", "/sapi/v1/capital/deposit/hisrec",
+                        {"coin": "USDT", "limit": 50,
+                         "startTime": int((time.time() - 86400) * 1000)})
+    if data is not None:
+        for d in (data if isinstance(data, list) else []):
+            try:
+                if str(d.get("status")) not in ("1", "6", "SUCCESS"):
+                    continue
+                tx = str(d.get("txId") or d.get("id") or "")
+                amt = float(d.get("amount") or 0)
+                if not tx or amt <= 0 or tx_seen(tx):
+                    continue
+                r = match_pending(amt, "USDT", "USDT")
+                if r:
+                    settle(r, amt, tx, "USDT", auto_ok("USDT"))
+            except Exception as e:
+                print("[bx] deposit row: %s" % e)
+
+
+def start_topup_binance(uid, cents):
+    bid = binance_id()
+    if not bid:
+        replace(uid, "🟡 Binance Pay is not configured yet.", kb_menu(uid))
+        return
+    amount = "%.2f" % (cents / 100.0)
+    con = db()
+    con.execute("UPDATE topups SET status='expired' WHERE uid=? AND status='wait'", (uid,))
+    n = con.execute("SELECT COUNT(*) c FROM topups").fetchone()["c"] + 1
+    code = "P%04d" % n
+    con.execute("INSERT INTO topups(uid,cents,pay_khr,pay_amount,pay_currency,code,status,created,updated) "
+                "VALUES(?,?,?,?,?,?,'review',?,?)",
+                (uid, cents, 0, amount, "BINANCE", code, int(time.time()), int(time.time())))
+    con.commit()
+    tid = con.execute("SELECT last_insert_rowid() i").fetchone()["i"]
+    con.close()
+
+    text = ("🛒 <b>Purchase Instructions</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n\n"
+            "📅 Duration: <b>%s</b>\n"
+            "💰 Amount: <b>%s USDT</b>\n"
+            "💳 Method: <b>Binance Pay</b>\n\n"
+            "1️⃣ Binance App → Pay → Send\n"
+            "2️⃣ Binance ID: <code>%s</code>\n"
+            "3️⃣ Amount: <b>%s USDT</b>\n\n"
+            "✅ After paying, send the <b>Order ID</b> here.\n"
+            "📱 Find it: Binance App → Pay → History → tap the payment → Order ID\n\n"
+            "⚠️ Payment must be within the last 5 hours.\n"
+            "Ref <code>%s</code>")
+    plan_label = tr(uid, "choose_duration") if False else "%s" % money(cents)
+
+    # find the plan label the buyer actually picked
+    for mi in range(len(MODES)):
+        for pi, pl in enumerate(plans_for(mi)):
+            if pl["cents"] == cents:
+                plan_label = pl["label"]
+                break
+
+    kb = [[{"text": "✅ I paid — send Order ID", "callback_data": "tup:%d" % tid,
+            "style": "success"}],
+          [{"text": "⬅ Back", "callback_data": "topup", "style": "danger"}]]
+    body = text % (plan_label, amount, bid, amount, code)
+    chat_id = uid
+    if os.path.exists(BINANCE_QR):
+        ui_clear(uid, keep=None)
+        r = tg_photo(chat_id, BINANCE_QR, body, kb)
+        if r.get("ok"):
+            try:
+                ui_save(uid, r["result"]["message_id"])
+                con = db()
+                con.execute("UPDATE topups SET qr_mid=? WHERE id=?",
+                            (r["result"]["message_id"], tid))
+                con.commit()
+                con.close()
+            except Exception:
+                pass
+            return
+    replace_inline(uid, body, kb)
+
+
+def await_binance_ref(uid, tid):
+    con = db()
+    r = con.execute("SELECT * FROM topups WHERE id=? AND uid=?", (tid, uid)).fetchone()
+    con.close()
+    if not r or r["status"] != "review":
+        return False
+    kv_set("refwait:%d" % uid, str(tid))
+    send(uid, "📱 <b>Send the Order ID</b>\n\n"
+              "Binance App → Pay → History → tap the payment → Order ID\n"
+              "Paste it here.")
+    return True
+
+
+def valid_order_id(ref):
+    """Binance Pay order ids are long digit strings. Anything else is a guess."""
+    ref = (ref or "").strip()
+    if not ref.isdigit():
+        return False, "Digits only — copy it from Binance, no letters or spaces."
+    if not (15 <= len(ref) <= 24):
+        return False, "That length is not a Binance order id (15–24 digits)."
+    con = db()
+    dup = con.execute("SELECT code FROM topups WHERE tx_ref=? AND status!='expired'",
+                      (ref,)).fetchone()
+    con.close()
+    if dup:
+        return False, "That order id was already used."
+    return True, ""
+
+
+def take_binance_ref(uid, text):
+    tid = kv_get("refwait:%d" % uid)
+    if not tid:
+        return False
+    ok, why = valid_order_id(text)
+    if not ok:
+        bad = int(kv_get("refbad:%d" % uid, "0") or 0) + 1
+        kv_set("refbad:%d" % uid, str(bad))
+        if bad >= 3:
+            kv_set("refwait:%d" % uid, "")
+            kv_set("refbad:%d" % uid, "0")
+            con = db()
+            con.execute("UPDATE topups SET status='expired' WHERE id=?", (int(tid),))
+            con.commit()
+            con.close()
+            send(uid, "❌ Too many invalid ids. Start the top-up again.")
+            return True
+        send(uid, "❌ <b>Not a valid Order ID</b> (%d/3)\n\n%s\n\n"
+                  "Binance App → Pay → History → tap the payment → Order ID\n"
+                  "It is a long number, e.g. <code>265312345678901234</code>"
+             % (bad, html.escape(why)))
+        return True
+    ref = text.strip()
+    kv_set("refbad:%d" % uid, "0")
+    kv_set("refwait:%d" % uid, "")
+    con = db()
+    con.execute("UPDATE topups SET tx_ref=? WHERE id=?", (ref, int(tid)))
+    con.commit()
+    r = con.execute("SELECT * FROM topups WHERE id=?", (int(tid),)).fetchone()
+    con.close()
+    auto = False
+    why = ""
+    if binance_keys()[0]:
+        auto, why = binance_pay_find(ref, r["pay_amount"])
+        if auto:
+            con = db()
+            con.execute("UPDATE topups SET status='review' WHERE id=?", (int(tid),))
+            con.commit()
+            con.close()
+
+    send(uid, "✅ Received. The admin verifies it now — the key arrives here.")
+    head = "🟡 <b>Binance claim</b>"
+    if auto:
+        head += " · ✅ auto-verified"
+    body = ("%s\n\n"
+            "User     <code>%d</code>\n"
+            "Amount   <b>%s USDT</b>\n"
+            "Ref      <code>%s</code>\n"
+            "Order ID <code>%s</code>\n\n"
+            % (head, uid, r["pay_amount"], html.escape(r["code"]), html.escape(ref)))
+    if auto:
+        body += "API says this payment is valid."
+    elif why and why != "no_api_keys":
+        body += "Check it manually.\n<i>%s</i>" % html.escape(why)
+    else:
+        body += "Check it in Binance → Pay → History before approving."
+    for a in admins():
+        send(a, body,
+             [[{"text": "✅ Approve", "callback_data": "tua:%d" % r["id"], "style": "success"},
+               {"text": "✖ Reject", "callback_data": "tur:%d" % r["id"], "style": "danger"}]])
+    return True
+
+
+def start_topup_binance(uid, cents):
+    bid = binance_id()
+    if not bid:
+        replace(uid, "🟡 Binance Pay is not configured yet.", kb_menu(uid))
+        return
+    amount = "%.2f" % (cents / 100.0)
+    con = db()
+    con.execute("UPDATE topups SET status='expired' WHERE uid=? AND status='wait'", (uid,))
+    n = con.execute("SELECT COUNT(*) c FROM topups").fetchone()["c"] + 1
+    code = "P%04d" % n
+    con.execute("INSERT INTO topups(uid,cents,pay_khr,pay_amount,pay_currency,code,status,created,updated) "
+                "VALUES(?,?,?,?,?,?,'review',?,?)",
+                (uid, cents, 0, amount, "BINANCE", code, int(time.time()), int(time.time())))
+    con.commit()
+    tid = con.execute("SELECT last_insert_rowid() i").fetchone()["i"]
+    con.close()
+
+    text = ("🛒 <b>Purchase Instructions</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n\n"
+            "📅 Duration: <b>%s</b>\n"
+            "💰 Amount: <b>%s USDT</b>\n"
+            "💳 Method: <b>Binance Pay</b>\n\n"
+            "1️⃣ Binance App → Pay → Send\n"
+            "2️⃣ Binance ID: <code>%s</code>\n"
+            "3️⃣ Amount: <b>%s USDT</b>\n\n"
+            "✅ After paying, send the <b>Order ID</b> here.\n"
+            "📱 Find it: Binance App → Pay → History → tap the payment → Order ID\n\n"
+            "⚠️ Payment must be within the last 5 hours.\n"
+            "Ref <code>%s</code>")
+    plan_label = tr(uid, "choose_duration") if False else "%s" % money(cents)
+
+    # find the plan label the buyer actually picked
+    for mi in range(len(MODES)):
+        for pi, pl in enumerate(plans_for(mi)):
+            if pl["cents"] == cents:
+                plan_label = pl["label"]
+                break
+
+    kb = [[{"text": "✅ I paid — send Order ID", "callback_data": "tup:%d" % tid,
+            "style": "success"}],
+          [{"text": "⬅ Back", "callback_data": "topup", "style": "danger"}]]
+    body = text % (plan_label, amount, bid, amount, code)
+    chat_id = uid
+    if os.path.exists(BINANCE_QR):
+        ui_clear(uid, keep=None)
+        r = tg_photo(chat_id, BINANCE_QR, body, kb)
+        if r.get("ok"):
+            try:
+                ui_save(uid, r["result"]["message_id"])
+                con = db()
+                con.execute("UPDATE topups SET qr_mid=? WHERE id=?",
+                            (r["result"]["message_id"], tid))
+                con.commit()
+                con.close()
+            except Exception:
+                pass
+            return
+    replace_inline(uid, body, kb)
+
+
+def await_binance_ref(uid, tid):
+    con = db()
+    r = con.execute("SELECT * FROM topups WHERE id=? AND uid=?", (tid, uid)).fetchone()
+    con.close()
+    if not r or r["status"] != "review":
+        return False
+    kv_set("refwait:%d" % uid, str(tid))
+    send(uid, "📱 <b>Send the Order ID</b>\n\n"
+              "Binance App → Pay → History → tap the payment → Order ID\n"
+              "Paste it here.")
+    return True
+
+
+
+
+def claim_binance(uid, tid):
+    """Buyer says paid — hand it to the admins with buttons."""
+    con = db()
+    r = con.execute("SELECT * FROM topups WHERE id=? AND uid=?", (tid, uid)).fetchone()
+    con.close()
+    if not r or r["status"] != "review":
+        return False, "not pending"
+    for a in admins():
+        send(a, "🟡 <b>Binance claim</b>\n\n"
+                "User   <code>%d</code>\nAmount <b>%s</b>\nRef    <code>%s</code>"
+                % (uid, r["pay_amount"], r["code"]),
+             [[{"text": "✅ Approve", "callback_data": "tua:%d" % r["id"], "style": "success"},
+               {"text": "✖ Reject", "callback_data": "tur:%d" % r["id"], "style": "danger"}]])
+    return True, "sent"
+
+
+def decide_binance(tid, approve):
+    con = db()
+    r = con.execute("SELECT * FROM topups WHERE id=?", (tid,)).fetchone()
+    con.close()
+    if not r or r["status"] != "review":
+        return None
+    if not approve:
+        con = db()
+        con.execute("UPDATE topups SET status='expired' WHERE id=?", (tid,))
+        con.commit()
+        con.close()
+        send(r["uid"], "❌ Payment for <code>%s</code> was not confirmed." % html.escape(r["code"]))
+        return r
+    con = db()
+    cur = con.execute("UPDATE topups SET status='credited' WHERE id=? AND status='review'", (tid,))
+    con.commit()
+    ok = cur.rowcount == 1
+    con.close()
+    if ok:
+        credit_balance(r["uid"], r["cents"], "binance %s" % r["code"], r["qr_mid"], r["code"])
+    return r
+
+
+def start_topup_usdt(uid, cents):
+    addr = usdt_addr()
+    if not addr:
+        replace(uid, "🪙 USDT is not configured yet.", kb_menu(uid))
+        return
+    amount = "%.2f" % (cents / 100.0)
+    con = db()
+    con.execute("UPDATE topups SET status='expired' WHERE uid=? AND status='wait'", (uid,))
+    n = con.execute("SELECT COUNT(*) c FROM topups").fetchone()["c"] + 1
+    code = "U%04d" % n
+    con.execute("INSERT INTO topups(uid,cents,pay_khr,pay_amount,pay_currency,code,status,created,updated) "
+                "VALUES(?,?,?,?,?,?,'wait',?,?)",
+                (uid, cents, 0, amount, "USDT", code, int(time.time()), int(time.time())))
+    con.commit()
+    con.close()
+
+    text = ("🪙 <b>Top up %s</b>\n\n"
+            "Send <b>%s USDT</b> (BEP20 / BSC)\n"
+            "To  <code>%s</code>\n"
+            "Ref <code>%s</code>\n\n"
+            "Network must be <b>BEP20 (BSC)</b> — other networks are lost.\n"
+            "Credited automatically in ~30 seconds."
+            % (money(cents), amount, addr, code))
+    replace(uid, text, kb_topup(uid))
+
+
+def start_topup(uid, cents):
+    last = kv_get("last_topup:%d" % uid)
+    if last and time.time() - float(last) < 3:
+        return
+    kv_set("last_topup:%d" % uid, str(time.time()))
+    # choosing a new amount makes the previous QR void
+    con = db()
+    con.execute("UPDATE topups SET status='expired', updated=? "
+                "WHERE uid=? AND status='wait'", (int(time.time()), uid))
+    con.commit()
+    con.close()
+
+    con = db()
+    try:
+        n = con.execute("SELECT COUNT(*) c FROM topups").fetchone()["c"] + 1
+        code = "T%04d" % n
+        amount, cur = free_amount(cents, code)
+        con.execute("INSERT INTO topups(uid,cents,pay_khr,pay_amount,pay_currency,code,status,created,updated) "
+                    "VALUES(?,?,?,?,?,?,'wait',?,?)",
+                    (uid, cents, int(float(amount)) if cur == "KHR" else 0, amount, cur, code,
+                     int(time.time()), int(time.time())))
+        con.commit()
+    except Exception as e:
+        print("[topup] %s" % e)
+        con.rollback()
+        con.close()
+        push(uid, "Try again.", kb_topup(uid))
+        return
+    finally:
+        try:
+            con.close()
+        except Exception:
+            pass
+
+    expiry = time.strftime("%H:%M", time.localtime(time.time() + TOPUP_TTL))
+    mins = TOPUP_TTL // 60
+    deadline = int(time.time()) + TOPUP_TTL
+    text = qr_caption(uid, cents, amount, cur, code)
+
+    if STATIC_KHQR:
+        png = make_qr(code, amount, cur)
+        if png:
+            r = replace(uid, text, kb_topup(uid), media=png)
+            try:
+                os.remove(png)
+            except Exception:
+                pass
+            if r.get("ok"):
+                try:
+                    res = r["result"]
+                    fid = res["photo"][-1]["file_id"]
+                    mid = res["message_id"]
+                    con = db()
+                    con.execute("UPDATE topups SET qr_mid=?, qr_fid=?, deadline=?, next_tick=? "
+                                "WHERE code=?",
+                                (mid, fid, deadline, int(time.time()) + 30, code))
+                    con.commit()
+                    con.close()
+                except Exception as e:
+                    print("[qr] register: %s" % e)
+            return
+
+    replace(uid, text + "\n\n" + PAY_LINK, kb_topup(uid))
+
+
+def cb_tu(uid, chat_id, mid, idx, cb):
+    if not (0 <= idx < len(TOPUPS)):
+        answer(cb, "bad amount")
+        return
+    answer(cb)
+    start_topup(uid, TOPUPS[idx])
+
+
+def make_qr(code, amount, currency):
+    try:
+        import khqr as khqr_mod
+    except Exception as e:
+        print("[qr] module: %s" % e)
+        return None
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "qr_%s.png" % code)
+    try:
+        payload = khqr_mod.make(STATIC_KHQR.strip(), amount, currency)
+        if not khqr_mod.check(payload):
+            print("[qr] checksum failed")
+            return None
+        khqr_mod.render(payload, path, box=9, border=3)
+        return path
+    except Exception as e:
+        print("[qr] %s" % e)
+        return None
+
+
+def cb_bal(uid, chat_id, mid, cb):
+    con = db()
+    r = user(con, uid)
+    spent = con.execute("SELECT COALESCE(SUM(cents),0) s FROM keys WHERE uid=?",
+                        (uid,)).fetchone()["s"]
+    con.close()
+    answer(cb)
+    show(uid, mid,
+         "<b>Wallet</b>\n\n💳 Balance <b>%s</b>\nSpent %s" % (money(r["balance"]), money(spent)),
+         [[{"text": "🔝 Top Up", "callback_data": "topup"}],
+          [{"text": "🏠 Menu", "callback_data": "home"}]])
+
+
+def cb_orders(uid, chat_id, mid, cb):
+    con = db()
+    rows = con.execute("SELECT days,key,mode FROM keys WHERE uid=? ORDER BY id DESC LIMIT 15",
+                       (uid,)).fetchall()
+    con.close()
+    answer(cb)
+    if not rows:
+        show(uid, mid, "No orders yet.",
+             [[{"text": "🛒 Buy Now", "callback_data": "buy"}],
+              [{"text": "🏠 Menu", "callback_data": "home"}]])
+        return
+    out = ["<b>My orders</b>", ""]
+    for r in rows:
+        out.append("<code>%s</code>  %dd  %s" % (esc(r["key"]), r["days"], esc(r["mode"] or "")))
+    show(uid, mid, "\n".join(out), [[{"text": "🏠 Menu", "callback_data": "home"}]])
+
+
+# ============================== HANDLERS ==============================
+
+def h_start(msg):
+    uid = msg["from"]["id"]
+    con = db()
+    user(con, uid, msg["from"].get("username"), msg["from"].get("first_name"))
+    con.close()
+    set_state(uid, "menu")
+    show_banner_reply(uid, home_text(uid), kb_menu(uid))
+    set_commands()
+
+
+def menu_action(msg, label):
+    """A press on the persistent keyboard."""
+    uid = msg["from"]["id"]
+    handle_reply(uid, label)
+
+
+def h_help(msg):
+    uid = msg["from"]["id"]
+    send(msg["chat"]["id"],
+         "<b>%s</b>\n\n1. Top up your wallet\n2. Buy a key\n3. Copy it into the app\n\n"
+         "/start  menu\n/mykeys  your keys\n/help   this text"
+         % esc(BOT_NAME))
+
+
+def h_mykeys(msg):
+    uid = msg["from"]["id"]
+    con = db()
+    rows = con.execute("SELECT days,key FROM keys WHERE uid=? ORDER BY id DESC LIMIT 20",
+                       (uid,)).fetchall()
+    con.close()
+    if not rows:
+        send(msg["chat"]["id"], "No keys yet.")
+        return
+    send(msg["chat"]["id"], "\n".join(["<b>Your keys</b>", ""] +
+                                      ["<code>%s</code>  %dd" % (esc(r["key"]), r["days"])
+                                       for r in rows]))
+
+
+def h_stock(msg):
+    if msg["from"]["id"] not in admins():
+        return
+    me = panel_me()
+    con = db()
+    n = con.execute("SELECT COUNT(*) c FROM topups WHERE status='wait'").fetchone()["c"]
+    nk = con.execute("SELECT COUNT(*) c FROM keys").fetchone()["c"]
+    con.close()
+    if me.get("success"):
+        send(msg["chat"]["id"],
+             "<b>Panel</b>\ncredits <b>%s</b>\nkeys sold %d\nwaiting topups %d"
+             % (esc(me.get("tokens")), nk, n))
+    else:
+        send(msg["chat"]["id"], "panel error: " + esc(me.get("error")))
+
+
+def h_give(msg, args):
+    if msg["from"]["id"] not in admins():
+        return
+    try:
+        uid = int(args[0])
+        cents = int(round(float(args[1]) * 100))
+    except Exception:
+        send(msg["chat"]["id"], "usage: /give <uid> <usd>")
+        return
+    con = db()
+    user(con, uid)
+    con.execute("UPDATE users SET balance=balance+? WHERE uid=?", (cents, uid))
+    con.commit()
+    con.close()
+    send(msg["chat"]["id"], "gave %s to %d" % (money(cents), uid))
+    send(uid, "Admin added %s to your wallet. New balance %s"
+         % (money(cents), money(balance(uid))))
+
+
+def handle_update(u):
+    try:
+        # ---- payment notification groups / channels (ABA, PayWay, PPay) ----
+        for kind in ("message", "channel_post"):
+            if kind in u:
+                g = u[kind]
+                ctype = (g.get("chat") or {}).get("type", "private")
+                if ctype in ("group", "supergroup", "channel"):
+                    txt = g.get("text") or g.get("caption") or ""
+                    cur, amt = norm_amount(txt)
+                    cid = g["chat"]["id"]
+                    mid = g.get("message_id")
+                    src = g.get("sender_chat", {}).get("title") or g["chat"].get("title", "")
+
+                    if PAY_CHAT_IDS and cid not in PAY_CHAT_IDS:
+                        print("[grp] ignored chat=%s (%s)" % (cid, src))
+                        return
+
+                    if amt and mid:
+                        con = db()
+                        try:
+                            con.execute("INSERT INTO payments(chat_id,msg_id,at) VALUES(?,?,?)",
+                                        (cid, mid, int(time.time())))
+                            con.commit()
+                            fresh = True
+                        except Exception:
+                            fresh = False
+                        con.close()
+                        if not fresh:
+                            print("[grp] duplicate message %s/%s" % (cid, mid))
+                            return
+
+                    print("[grp] %s chat=%s amount=%s %r" % (ctype, cid, amt, txt[:80]))
+                    if amt:
+                        res = handle_payment(txt, "tg:%s/%s" % (cid, mid))
+                        print("[grp] hook ->", json.dumps(res)[:200])
+                    return
+
+        if "message" in u:
+            m0 = u["message"]
+            print("[msg] uid=%d @%s %r" % (m0["from"]["id"], m0["from"].get("username"),
+                                           (m0.get("text") or "")[:40]))
+        elif "callback_query" in u:
+            print("[cb] uid=%d @%s %s" % (u["callback_query"]["from"]["id"],
+                                          u["callback_query"]["from"].get("username"),
+                                          u["callback_query"].get("data")))
+        if "message" in u:
+            m = u["message"]
+            text = (m.get("text") or "").strip()
+            low = text.lower()
+
+            uid0 = m["from"]["id"]
+            if uid0 not in admins():
+                key = "thr:%d" % uid0
+                prev = float(kv_get(key, "0") or 0)
+                if time.time() - prev < 0.6:
+                    return
+                kv_set(key, str(time.time()))
+
+            if (m["from"]["id"] in admins() and m.get("document")
+                    and "restore" in (" ".join([low, (m.get("caption") or "").lower()]))):
+                return restore_db(m)
+
+            if (m["from"]["id"] in admins() and not low.startswith("/")
+                    and admin_capture(m["from"]["id"], m)):
+                return
+            if not low.startswith("/") and take_binance_ref(m["from"]["id"], text):
+                tg("deleteMessage", {"chat_id": m["chat"]["id"],
+                                     "message_id": m["message_id"]})
+                return
+            if maint_on() and m["from"]["id"] not in admins():
+                send(m["chat"]["id"], "🛠 <b>Under maintenance</b>\n\nBack shortly.")
+                return
+            parts = text.split()
+            if low.startswith("/start"):
+                h_start(m)
+            elif low.startswith("/help"):
+                h_help(m)
+            elif low.startswith("/mykeys"):
+                h_mykeys(m)
+            elif low.startswith("/stock"):
+                h_stock(m)
+            elif low.startswith("/backup"):
+                if m["from"]["id"] in admins():
+                    tmp = os.path.join(os.path.dirname(os.path.abspath(__file__)), "shop_backup.db")
+                    db_snapshot(tmp)
+                    r = tg_document(m["chat"]["id"], tmp, "💾 shop.db · %.0f KB"
+                                    % (os.path.getsize(tmp) / 1024))
+                    os.remove(tmp)
+                    if not r.get("ok"):
+                        send(m["chat"]["id"], "backup failed")
+            elif low.startswith("/auto"):
+                if m["from"]["id"] in admins():
+                    parts2 = text.split()
+                    if len(parts2) == 2 and parts2[1].lower() == "on":
+                        send(m["chat"]["id"],
+                             "🔒 auto credit is disabled.\n\n"
+                             "No payment source is verified by the server yet, "
+                             "so every payment waits for your Approve.")
+                    elif len(parts2) == 2 and parts2[1].lower() == "off":
+                        kv_set("cfg:auto", json.dumps({"ABA": False, "USDT": False, "BINANCE": False}))
+                        send(m["chat"]["id"], "🔒 auto credit: all OFF (manual approve)")
+                    elif len(parts2) == 3:
+                        src = parts2[1].upper()
+                        on = parts2[2].lower() in ("on", "1", "true", "yes")
+                        cur = auto_map()
+                        cur[src] = on
+                        kv_set("cfg:auto", json.dumps(cur))
+                        send(m["chat"]["id"], "⚡ %s auto = %s" % (src, "ON" if on else "OFF"))
+                    else:
+                        send(m["chat"]["id"], "auto: %s\n\n"
+                                              "/auto on | /auto off | /auto USDT on"
+                             % json.dumps(auto_map()))
+            elif low.startswith("/binanceapi"):
+                if m["from"]["id"] in admins():
+                    parts2 = text.split()
+                    if len(parts2) >= 3:
+                        kv_set("cfg:binance_key", parts2[1])
+                        kv_set("cfg:binance_secret", parts2[2])
+                        send(m["chat"]["id"], "🔑 Binance API keys saved. "
+                                              "Order IDs are now checked automatically.")
+                    else:
+                        k, _ = binance_keys()
+                        send(m["chat"]["id"], "🔑 Binance API: %s\n\n"
+                                              "Set: /binanceapi KEY SECRET"
+                             % ("configured" if k else "not set"))
+            elif low.startswith("/binance"):
+                if m["from"]["id"] in admins():
+                    parts2 = text.split()
+                    if len(parts2) >= 2 and parts2[1].isdigit():
+                        kv_set("cfg:binance", parts2[1])
+                        send(m["chat"]["id"], "🟡 Binance Pay ID set: <code>%s</code>"
+                             % html.escape(parts2[1]))
+                    else:
+                        send(m["chat"]["id"], "🟡 Binance Pay ID: <code>%s</code>\n\n"
+                                              "Set it: /binance 123456789"
+                             % html.escape(binance_id() or "not set"))
+            elif low.startswith("/usdt"):
+                if m["from"]["id"] in admins():
+                    args = text.split()
+                    if len(args) >= 2:
+                        a = args[1].strip()
+                        if a.lower().startswith("0x") and len(a) == 42:
+                            kv_set("cfg:usdt", a)
+                            send(m["chat"]["id"],
+                                 "🪙 USDT address set:\n<code>%s</code>\n\n"
+                                 "Network: BEP20 only." % html.escape(a))
+                        else:
+                            send(m["chat"]["id"], "not a valid 0x address")
+                    else:
+                        cur = usdt_addr() or "not set"
+                        send(m["chat"]["id"],
+                             "🪙 USDT (BEP20)\n<code>%s</code>\n\n"
+                             "Set it: /usdt 0xYourAddress" % html.escape(cur))
+            elif low.startswith("/stockadd"):
+                if m["from"]["id"] in admins():
+                    parts2 = text.split()
+                    if len(parts2) >= 4:
+                        ok = stock_add(int(parts2[1]), " ".join(parts2[2:-1]), parts2[-1])
+                        send(m["chat"]["id"], "📦 stock add: " + ("ok" if ok else "failed"))
+                    else:
+                        send(m["chat"]["id"], "usage: /stockadd <days> <MODE> <key>")
+            elif low.startswith("/stocklist"):
+                if m["from"]["id"] in admins():
+                    con = db()
+                    rows = con.execute("SELECT days,mode,key FROM stock WHERE used=0 "
+                                       "ORDER BY id").fetchall()
+                    con.close()
+                    if not rows:
+                        send(m["chat"]["id"], "📦 stock empty")
+                    else:
+                        out = ["📦 <b>Stock</b>", ""]
+                        for r in rows:
+                            out.append("<code>%s</code>  %dd %s"
+                                       % (r["key"], r["days"], r["mode"]))
+                        send(m["chat"]["id"], "\n".join(out))
+            elif low.startswith("/cast"):
+                h_cast(m, text[5:].strip())
+            elif low.startswith("/admin"):
+                if m["from"]["id"] in admins():
+                    replace_inline(m["from"]["id"], admin_panel_text(), admin_panel_kb())
+            elif low.startswith("/id"):
+                print("[id] %d @%s" % (m["from"]["id"], m["from"].get("username")))
+                send(m["chat"]["id"], "your id: <code>%d</code>" % m["from"]["id"])
+            elif low.startswith("/give"):
+                h_give(m, parts[1:])
+            elif low.startswith("/clean"):
+                if m["from"]["id"] in admins():
+                    mid = m["message_id"]
+                    n = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 40
+                    killed = 0
+                    for i in range(mid - 1, max(0, mid - 1 - n), -1):
+                        r = tg("deleteMessage", {"chat_id": m["chat"]["id"], "message_id": i})
+                        if r.get("ok"):
+                            killed += 1
+                    tg("deleteMessage", {"chat_id": m["chat"]["id"], "message_id": mid})
+                    print("[clean] removed %d messages below %d" % (killed, mid))
+            elif text:
+                uid_x = m["from"]["id"]
+                act = action_of(uid_x, text)
+                prices = [money(pl["cents"]) for pl in plans_for(0)]
+                modes = [x["label"] for x in MODES]
+                amounts = [money(c) for c in TOPUPS]
+                ui_press = (act is not None
+                            or any(p in text for p in prices)
+                            or any(p in text for p in amounts)
+                            or any(x in text for x in modes)
+                            or "⬅" in text or "🏠" in text)
+
+                cur, amt = norm_amount(text)
+                if (not ui_press and uid_x in admins() and amt):
+                    res = handle_payment(text, "admin:%d" % uid_x)
+                    send(m["chat"]["id"], "hook → <code>%s</code>"
+                         % esc(json.dumps(res)[:250]))
+                else:
+                    handle_reply(uid_x, text)
+                tg("deleteMessage", {"chat_id": m["chat"]["id"],
+                                     "message_id": m["message_id"]})
+
+            return
+
+        if "callback_query" in u:
+            q = u["callback_query"]
+            uid = q["from"]["id"]
+            cid = q["message"]["chat"]["id"]
+            mid = q["message"]["message_id"]
+            d = q.get("data") or ""
+            cb = q["id"]
+            if d.startswith("adm:"):
+                part = d.split(":")
+                if uid not in admins():
+                    answer(cb, "no")
+                elif len(part) == 2 and part[1] == "home":
+                    answer(cb)
+                    replace_inline(uid, admin_panel_text(), admin_panel_kb())
+                elif part[1] == "texts":
+                    cb_admin_texts(uid, cid, mid, cb)
+                elif part[1] == "maint":
+                    cb_admin_maint(uid, cid, mid, cb)
+                elif part[1] == "stats":
+                    cb_admin_stats(uid, cid, mid, cb)
+                elif part[1] == "cast":
+                    cb_admin_cast(uid, cid, mid, cb)
+                elif part[1] == "banner":
+                    cb_admin_banner(uid, cid, mid, cb)
+                elif part[1] == "emoji":
+                    cb_admin_emoji(uid, cid, mid, cb)
+                elif part[1] == "E":
+                    cb_admin_emoji_key(uid, cid, mid, cb, part[2])
+                elif part[1] == "L":
+                    cb_admin_lang(uid, cid, mid, cb, part[2])
+                elif part[1] == "K":
+                    cb_admin_key(uid, cid, mid, cb, part[2], part[3])
+            elif d == "home":
+                cb_home(uid, cid, mid, cb)
+            elif d.startswith("lang:"):
+                set_lang(uid, d.split(":")[1])
+                set_state(uid, "menu")
+                answer(cb, "✓")
+                replace(uid, home_text(uid), kb_menu(uid))
+            elif d.startswith("pb:"):
+                _, mi, pi = d.split(":")
+                mi, pi = int(mi), int(pi)
+                ok, msg, key = do_purchase(uid, mi, pi)
+                set_state(uid, "menu")
+                answer(cb)
+                if ok and key:
+                    replace_inline(uid, msg, [
+                        [{"text": "📋 Copy key", "copy_text": {"text": key}, "style": "success"}],
+                        [{"text": "🛒 Buy another", "callback_data": "buy", "style": "primary"}],
+                    ])
+                else:
+                    replace(uid, msg, kb_menu(uid))
+            elif d.startswith("pq:"):
+                _, mi, pi = d.split(":")
+                answer(cb)
+                set_state(uid, "menu")
+                start_buy_qr(uid, int(mi), int(pi))
+            elif d == "back:0":
+                answer(cb)
+                set_state(uid, "menu")
+                replace(uid, home_text(uid), kb_menu(uid))
+            elif d == "buy":
+                cb_buy(uid, cid, mid, cb)
+            elif d.startswith("mode:"):
+                cb_mode(uid, cid, mid, int(d.split(":")[1]), cb)
+            elif d.startswith("pl:"):
+                _, mi, pi = d.split(":")
+                cb_plan(uid, cid, mid, int(mi), int(pi), cb)
+            elif d == "topup":
+                cb_topup(uid, cid, mid, cb)
+            elif d.startswith("tu:"):
+                cb_tu(uid, cid, mid, int(d.split(":")[1]), cb)
+            elif d == "usdt":
+                answer(cb)
+                set_state(uid, "topup")
+                replace_inline(uid, "🪙 <b>USDT top up</b>\n\nChoose an amount.",
+                               [[{"text": "💵 %s" % money(c), "callback_data": "tuc:%d" % i,
+                                  "style": "success"}] for i, c in enumerate(TOPUPS)])
+            elif d.startswith("tuc:"):
+                answer(cb)
+                start_topup_usdt(uid, TOPUPS[int(d.split(":")[1])])
+            elif d == "binance":
+                answer(cb)
+                set_state(uid, "topup")
+                replace_inline(uid, "🟡 <b>Binance Pay</b>\n\nChoose an amount.",
+                               [[{"text": "💵 %s" % money(c), "callback_data": "tub:%d" % i,
+                                  "style": "primary"}] for i, c in enumerate(TOPUPS)])
+            elif d.startswith("tub:"):
+                answer(cb)
+                start_topup_binance(uid, TOPUPS[int(d.split(":")[1])])
+            elif d.startswith("tup:"):
+                answer(cb, "send the Order ID")
+                if not await_binance_ref(uid, int(d.split(":")[1])):
+                    send(uid, "That request expired. Start again.")
+            elif d.startswith("tua:") or d.startswith("tur:"):
+                if uid not in admins():
+                    answer(cb, "no")
+                else:
+                    tid = int(d.split(":")[1])
+                    approve = d.startswith("tua:")
+                    r = decide_binance(tid, approve)
+                    answer(cb, "done" if r else "gone")
+                    if r:
+                        replace_inline(uid, "✅ credited <code>%s</code>" % html.escape(r["code"]),
+                                       [[{"text": "⬅ Panel", "callback_data": "adm:home",
+                                          "style": "danger"}]])
+            elif d == "bal":
+                cb_bal(uid, cid, mid, cb)
+            elif d == "orders":
+                cb_orders(uid, cid, mid, cb)
+            return
+    except Exception as e:
+        print("[handle] %s" % e)
+
+
+# ============================== ADMIN PANEL ==============================
+
+EDIT_KEYS = [
+    "buy", "topup", "orders", "balance", "contact", "menu", "back", "lang",
+    "tagline", "choose_product", "choose_amount", "choose_duration",
+    "wallet", "key_ready", "copy_hint", "no_orders", "my_orders",
+    "contact_title", "scan_pay", "valid", "auto", "not_enough",
+    "lang_title", "use_buttons", "expired",
+]
+
+ADMIN_WAIT = {}          # uid -> ("text"|"lang", lang, key)
+
+
+def maint_on():
+    return kv_get("cfg:maintenance") == "1"
+
+
+def admin_panel_kb():
+    return [
+        [{"text": "💬 Texts", "callback_data": "adm:texts", "style": "primary"},
+         {"text": "🖼 Banner", "callback_data": "adm:banner", "style": "primary"}],
+        [{"text": "📣 Broadcast", "callback_data": "adm:cast", "style": "primary"}],
+        [{"text": "🔧 Maintenance", "callback_data": "adm:maint", "style": "danger"},
+         {"text": "📊 Stats", "callback_data": "adm:stats", "style": "success"}],
+    ]
+
+
+def admin_panel_text():
+    me = panel_me()
+    state = "🔴 ON" if maint_on() else "🟢 OFF"
+    return ("🛠 <b>Admin</b>\n\n"
+            "credits <b>%s</b> · maintenance %s\n\nPick a section."
+            % (esc(str(me.get("tokens", "?"))), state))
+
+
+def cb_admin(uid, cid, mid, cb):
+    if uid not in admins():
+        return
+    replace_inline(uid, admin_panel_text(), admin_panel_kb())
+    answer(cb)
+
+
+def cb_admin_texts(uid, cid, mid, cb):
+    if uid not in admins():
+        return
+    rows, row = [], []
+    for code, label in LANGS:
+        row.append({"text": label, "callback_data": "adm:L:%s" % code, "style": "primary"})
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([{"text": "⬅ Back", "callback_data": "adm:home", "style": "danger"}])
+    replace_inline(uid, "💬 <b>Texts</b>\n\nChoose a language.", rows)
+    answer(cb)
+
+
+def cb_admin_lang(uid, cid, mid, cb, code):
+    if uid not in admins():
+        return
+    rows = []
+    for k in EDIT_KEYS:
+        rows.append([{"text": k, "callback_data": "adm:K:%s:%s" % (code, k), "style": "primary"}])
+    rows.append([{"text": "⬅ Back", "callback_data": "adm:texts", "style": "danger"}])
+    replace_inline(uid, "💬 <b>%s</b>\n\nChoose the line to edit." % code, rows)
+    answer(cb)
+
+
+def cb_admin_key(uid, cid, mid, cb, code, key):
+    if uid not in admins():
+        return
+    cur = T.get(code, {}).get(key, "")
+    ADMIN_WAIT[uid] = ("text", code, key)
+    replace_inline(uid,
+                   "✏️ <b>%s · %s</b>\n\nNow: <code>%s</code>\n\n"
+                   "Send the new text in the next message.\n"
+                   "Send <code>-</code> to reset to default."
+                   % (code, key, esc(cur)),
+                   [[{"text": "Cancel", "callback_data": "adm:texts", "style": "danger"}]])
+    answer(cb)
+
+
+def save_override(lang, key, value):
+    try:
+        ovr = json.loads(kv_get("ovr:strings") or "{}")
+    except Exception:
+        ovr = {}
+    ovr.setdefault(lang, {})
+    if value == "-":
+        ovr[lang].pop(key, None)
+    else:
+        ovr[lang][key] = value
+    kv_set("ovr:strings", json.dumps(ovr, ensure_ascii=False))
+
+
+def cb_admin_maint(uid, cid, mid, cb):
+    if uid not in admins():
+        return
+    kv_set("cfg:maintenance", "0" if maint_on() else "1")
+    replace_inline(uid, admin_panel_text(), admin_panel_kb())
+    answer(cb, "maintenance " + ("ON" if maint_on() else "OFF"))
+
+
+def cb_admin_cast(uid, cid, mid, cb):
+    if uid not in admins():
+        return
+    replace_inline(uid,
+                   "📣 <b>Broadcast</b>\n\n"
+                   "Send:\n<code>/cast Your message here</code>\n\n"
+                   "It goes to every user who has started the bot.",
+                   [[{"text": "⬅ Back", "callback_data": "adm:home", "style": "danger"}]])
+    answer(cb)
+
+
+def h_cast(msg, text):
+    if msg["from"]["id"] not in admins() or not text:
+        return
+    con = db()
+    uids = [r["uid"] for r in con.execute("SELECT uid FROM users")]
+    con.close()
+    sent = 0
+    for u in uids:
+        r = send(u, "📣 " + esc(text))
+        if r.get("ok"):
+            sent += 1
+        time.sleep(0.05)
+    send(msg["chat"]["id"], "📣 sent to <b>%d</b> of %d" % (sent, len(uids)))
+
+
+def cb_admin_stats(uid, cid, mid, cb):
+    if uid not in admins():
+        return
+    con = db()
+    users = con.execute("SELECT COUNT(*) c FROM users").fetchone()["c"]
+    keys = con.execute("SELECT COUNT(*) c FROM keys").fetchone()["c"]
+    rev = con.execute("SELECT COALESCE(SUM(cents),0) s FROM keys").fetchone()["s"]
+    top = con.execute("SELECT COALESCE(SUM(cents),0) s FROM topups WHERE status='credited'").fetchone()["s"]
+    con.close()
+    me = panel_me()
+    replace_inline(uid,
+                   "📊 <b>Stats</b>\n\n"
+                   "users      <b>%d</b>\n"
+                   "keys sold  <b>%d</b>\n"
+                   "revenue    <b>%s</b>\n"
+                   "topped up  <b>%s</b>\n"
+                   "panel      <b>%s</b> credits"
+                   % (users, keys, money(rev), money(top), esc(str(me.get("tokens", "?")))),
+                   [[{"text": "⬅ Back", "callback_data": "adm:home", "style": "danger"}]])
+    answer(cb)
+
+
+def cb_admin_emoji(uid, cid, mid, cb):
+    if uid not in admins():
+        return
+    rows = []
+    for k in EMOJI_KEYS:
+        cur = cemoji_map().get(k, {}).get("alt") or emoji_of(k)
+        rows.append([{"text": "%s  %s" % (cur, k), "callback_data": "adm:E:%s" % k,
+                      "style": "primary"}])
+    rows.append([{"text": "⬅ Back", "callback_data": "adm:home", "style": "danger"}])
+    replace_inline(uid, "😀 <b>Emoji</b>\n\nPick a button, then send the emoji you want.\n"
+                        "Animated premium emoji work — forward one from your pack.",
+                   rows)
+    answer(cb)
+
+
+def cb_admin_emoji_key(uid, cid, mid, cb, key):
+    if uid not in admins():
+        return
+    ADMIN_WAIT[uid] = ("cemoji", None, key)
+    replace_inline(uid,
+                   "😀 <b>%s</b>\n\nSend the emoji now.\n"
+                   "Premium animated emoji: forward one from a pack.\n"
+                   "Send <code>-</code> to reset." % key,
+                   [[{"text": "Cancel", "callback_data": "adm:emoji", "style": "danger"}]])
+    answer(cb)
+
+
+def cb_admin_banner(uid, cid, mid, cb):
+    if uid not in admins():
+        return
+    ADMIN_WAIT[uid] = ("banner", None, None)
+    replace_inline(uid,
+                   "🖼 <b>Banner</b>\n\nSend a photo or a GIF now — it replaces the menu banner.",
+                   [[{"text": "Cancel", "callback_data": "adm:home", "style": "danger"}]])
+    answer(cb)
+
+
+def refresh_menu(uid):
+    """Push the keyboard again so a changed label or emoji is visible at once."""
+    try:
+        show_banner_reply(uid, home_text(uid), kb_menu(uid))
+    except Exception as e:
+        print("[menu] refresh: %s" % e)
+
+
+def admin_capture(uid, msg):
+    """Admin is answering a prompt."""
+    job = ADMIN_WAIT.get(uid)
+    if not job:
+        return False
+    kind, lang, key = job
+
+    if kind == "text":
+        txt = (msg.get("text") or "").strip()
+        if not txt:
+            return True
+        save_override(lang, key, txt)
+        ADMIN_WAIT.pop(uid, None)
+        replace_inline(uid, "✅ Saved <b>%s · %s</b>\n\n<code>%s</code>"
+                       % (lang, key, esc(txt[:200])), admin_panel_kb())
+        refresh_menu(uid)
+        return True
+
+    if kind == "cemoji":
+        ents = msg.get("entities") or []
+        cid = None
+        for e in ents:
+            if e.get("type") == "custom_emoji":
+                cid = e.get("custom_emoji_id")
+                break
+        txt = (msg.get("text") or "").strip()
+        if txt == "-":
+            set_cemoji(key, None, None)
+            ADMIN_WAIT.pop(uid, None)
+            replace_inline(uid, "✅ Reset <b>%s</b>" % key, admin_panel_kb())
+            refresh_menu(uid)
+            return True
+        if cid:
+            set_cemoji(key, cid, txt or "⭐")
+            ADMIN_WAIT.pop(uid, None)
+            replace_inline(uid, "✅ Animated emoji set for <b>%s</b>" % key, admin_panel_kb())
+            refresh_menu(uid)
+            return True
+        short = txt and len(txt) <= 8 and not any(c.isalnum() for c in txt)
+        if short:
+            set_emoji(key, txt)
+            ADMIN_WAIT.pop(uid, None)
+            replace_inline(uid, "✅ Plain emoji set for <b>%s</b>: %s" % (key, txt),
+                           admin_panel_kb())
+            refresh_menu(uid)
+            return True
+        # not an emoji — forget the prompt and let the normal handler run
+        ADMIN_WAIT.pop(uid, None)
+        print("[admin] emoji prompt cancelled by: %r" % txt[:40])
+        return False
+
+    if kind == "banner":
+        file_id = None
+        if msg.get("photo"):
+            file_id = msg["photo"][-1]["file_id"]
+        elif msg.get("animation"):
+            file_id = msg["animation"]["file_id"]
+        elif msg.get("document"):
+            file_id = msg["document"]["file_id"]
+        if not file_id:
+            return True
+        ADMIN_WAIT.pop(uid, None)
+        kv_set("banner_file_id", file_id)
+        replace_inline(uid, "🖼 Banner updated.", admin_panel_kb())
+        refresh_menu(uid)
+        return True
+
+    return False
+
+
+PID_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bot.pid")
+
+
+_LOCK_SOCK = None
+
+
+def claim_pid():
+    """Refuse to start twice. A socket on 127.0.0.1:8778 is the lock —
+    os.kill(pid, 0) does not work on Windows."""
+    global _LOCK_SOCK
+    import socket
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind(("127.0.0.1", 8778))
+        s.listen(1)
+    except OSError:
+        print("[!] another instance already holds the lock")
+        return False
+    _LOCK_SOCK = s
+    try:
+        with open(PID_FILE, "w", encoding="utf-8") as f:
+            f.write(str(os.getpid()))
+    except OSError:
+        pass
+    return True
+
+
+def run():
+    if not claim_pid():
+        return
+    me = tg("getMe")
+    if not me.get("ok"):
+        print("[!] bad token")
+        return
+    write_default_strings()
+    print("[*] running as @%s (%s)" % (me["result"]["username"], me["result"]["first_name"]))
+    db().close()
+    start_webhook()
+    threading.Thread(target=ticker, daemon=True).start()
+    threading.Thread(target=backup_loop, daemon=True).start()
+    print("[*] qr ticker running")
+    offset = int(kv_get("offset", "0") or 0)
+    while True:
+        try:
+            r = tg("getUpdates", {"offset": offset, "timeout": 25,
+                                  "allowed_updates": ["message", "callback_query",
+                                                      "channel_post", "edited_message"]},
+                   timeout=40)
+            if not r.get("ok"):
+                time.sleep(3)
+                continue
+            for u in r.get("result", []):
+                offset = u["update_id"] + 1
+                kv_set("offset", str(offset))
+                handle_update(u)
+        except KeyboardInterrupt:
+            return
+        except Exception as e:
+            print("[loop] %s" % e)
+            time.sleep(3)
+
+
+def selftest():
+    print("token set :", BOT_TOKEN[:12] + "...")
+    print("admins    :", admins())
+    print("db        :", DB_PATH)
+    print("plans     :", ", ".join("%s %s" % (p["label"], money(p["cents"])) for p in PLANS))
+    print("topups    :", ", ".join(money(c) for c in TOPUPS))
+    print("panel     :", json.dumps(panel_me())[:170])
+    con = db()
+    print("keys sold :", con.execute("SELECT COUNT(*) c FROM keys").fetchone()["c"])
+    print("open topup:", con.execute("SELECT COUNT(*) c FROM topups WHERE status='wait'").fetchone()["c"])
+    con.close()
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--selftest", action="store_true")
+    a = ap.parse_args()
+    if a.selftest:
+        selftest()
+    else:
+        run()
