@@ -2876,8 +2876,10 @@ def payway_poll_buys():
 
 # ========================= PANEL 2 (panelkey.shop) =========================
 PK_BASE = "https://reseller.panelkey.shop"
-PK_USER = "Angkor"
-PK_PASS = "Angkor25346"
+# credentials are NOT in this file -- the repo is public. Set them once from
+# Telegram with /pklogin <user> <pass>; they land in the DB.
+PK_USER = ""
+PK_PASS = ""
 PK_MARKUP = 2.0              # sell at twice the panel cost
 
 
@@ -2915,8 +2917,12 @@ def pk_token(force=False):
                     return t["token"]
             except Exception:
                 pass
+    user = (kv_get("cfg:pkuser", "") or PK_USER).strip()
+    pwd = (kv_get("cfg:pkpass", "") or PK_PASS).strip()
+    if not (user and pwd):
+        raise RuntimeError("panel2 login not configured -- send /pklogin user pass")
     st, res = pk_call("POST", "/api/v1/auth/login",
-                      {"username": PK_USER, "password": PK_PASS})
+                      {"username": user, "password": pwd})
     tok = res.get("access_token")
     if not tok:
         raise RuntimeError("panel2 login failed: %s" % str(res)[:120])
@@ -3432,6 +3438,30 @@ def handle_update(u):
                 h_help(m)
             elif low.startswith("/catalog"):
                 replace_inline(m["from"]["id"], cat_text(), cat_kb())
+            elif low.startswith("/pklogin"):
+                if m["from"]["id"] not in admins():
+                    return
+                args = parts[1:]
+                if len(args) >= 2:
+                    kv_set("cfg:pkuser", args[0])
+                    kv_set("cfg:pkpass", args[1])
+                    try:
+                        pk_token(True)
+                        bal = pk_balance()
+                        note = "login ok · balance %s" % bal
+                    except Exception as e:
+                        note = "FAIL %s" % str(e)[:120]
+                    try:
+                        tg("deleteMessage", {"chat_id": m["chat"]["id"],
+                                             "message_id": m["message_id"]})
+                    except Exception:
+                        pass
+                    send(m["chat"]["id"], "🌐 panel2: %s" % esc(note))
+                else:
+                    send(m["chat"]["id"],
+                         "usage: /pklogin <user> <pass>\n"
+                         "current user: <code>%s</code>"
+                         % esc((kv_get("cfg:pkuser", "") or "not set")))
             elif low.startswith("/pkbal"):
                 if m["from"]["id"] in admins():
                     bal = pk_balance()
