@@ -2994,6 +2994,37 @@ def pk_balance():
     return res.get("balance") if st == 200 else None
 
 
+PRICE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "prices.json")
+_PRICES = {"mtime": 0, "data": {}}
+
+
+def price_table():
+    try:
+        mt = os.path.getmtime(PRICE_FILE)
+    except OSError:
+        return {}
+    if mt != _PRICES["mtime"]:
+        try:
+            with open(PRICE_FILE, encoding="utf-8") as f:
+                _PRICES["data"] = json.load(f)
+            _PRICES["mtime"] = mt
+        except Exception as e:
+            print("[price] %s" % e)
+    return _PRICES["data"]
+
+
+def pk_dkey(pkg):
+    days = int(pkg.get("duration_days") or 0)
+    unit = (pkg.get("duration_unit") or "day").lower()
+    if unit.startswith("hour"):
+        return "%dh" % days
+    if unit.startswith("year"):
+        return "%dy" % days
+    if unit.startswith("month"):
+        return "%dmo" % days
+    return "%dd" % days
+
+
 def pk_price(cost):
     """Panel cost -> what the shop charges."""
     try:
@@ -3003,7 +3034,12 @@ def pk_price(cost):
     return max(cents, 100)
 
 
-def pk_sell_price(pkg):
+def pk_sell_price(pkg, game_id=None):
+    if game_id is not None:
+        row = (price_table().get(str(game_id)) or {}).get("price") or {}
+        hit = row.get(pk_dkey(pkg))
+        if isinstance(hit, int) and hit > 0:
+            return hit
     return pk_price(pkg.get("price") or 0)
 
 
@@ -3057,7 +3093,7 @@ def cb_cat(uid, cid, mid, cb, gid):
     for i, pkg in enumerate(g.get("packages") or []):
         if pkg.get("stock") == 0:
             continue
-        rows.append([{"text": "%s · %s" % (pkg["name"], money(pk_sell_price(pkg))),
+        rows.append([{"text": "%s · %s" % (pkg["name"], money(pk_sell_price(pkg, g["id"]))),
                       "callback_data": "cat:b:%d:%d" % (g["id"], i), "style": "success"}])
     rows.append([{"text": "⬅ Back", "callback_data": "cat:home", "style": "danger"}])
     answer(cb)
@@ -3076,7 +3112,7 @@ def cb_cat_buy(uid, cid, mid, cb, gid, idx):
         answer(cb, "bad")
         return
     pkg = pkgs[idx]
-    cents = pk_sell_price(pkg)
+    cents = pk_sell_price(pkg, g["id"])
     answer(cb, "charging…")
 
     con = db()
