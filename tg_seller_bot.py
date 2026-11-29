@@ -885,6 +885,9 @@ def usdt_poll():
 
 # ============================== STORE ==============================
 
+_IDX_TRIED = False
+
+
 def db():
     con = sqlite3.connect(DB_PATH, timeout=15)
     con.row_factory = sqlite3.Row
@@ -917,6 +920,7 @@ def db():
         updated INTEGER
     );
     CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);
+
     CREATE TABLE IF NOT EXISTS buys(
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         uid INTEGER NOT NULL,
@@ -954,6 +958,17 @@ def db():
         PRIMARY KEY(chat_id, msg_id)
     );
     """)
+    global _IDX_TRIED
+    if not _IDX_TRIED:
+        _IDX_TRIED = True
+        for _idx_sql in (
+                "CREATE UNIQUE INDEX IF NOT EXISTS topups_code_uq ON topups(code)",
+                "CREATE UNIQUE INDEX IF NOT EXISTS buys_code_uq ON buys(code)"):
+            try:
+                con.execute(_idx_sql)
+                con.commit()
+            except Exception as e:
+                print("[db] index: %s" % e)
     cols = [r[1] for r in con.execute("PRAGMA table_info(users)")]
     if "balance" not in cols:
         con.execute("ALTER TABLE users ADD COLUMN balance INTEGER NOT NULL DEFAULT 0")
@@ -1302,7 +1317,9 @@ class Hook(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
         q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-        if WEBHOOK_SECRET and (q.get("key") or [""])[0] != WEBHOOK_SECRET:
+        import hmac as _hmac
+        given = (q.get("key") or [""])[0]
+        if not WEBHOOK_SECRET or not _hmac.compare_digest(given, WEBHOOK_SECRET):
             self._r({"ok": False, "error": "bad_key"})
             return
         self._r({"ok": True, "waiting": waiting(), "uptime": int(time.time() - START_TS)})
@@ -1922,7 +1939,7 @@ def stock_add(days, mode, key):
 
 
 def take_stock(days, mode):
-    """A pre-made key of this plan, or None."""
+    """A pre-made key of this plan, or None. Read-only peek."""
     con = db()
     r = con.execute("SELECT * FROM stock WHERE days=? AND mode=? AND used=0 "
                     "ORDER BY id ASC LIMIT 1", (days, mode)).fetchone()
@@ -1930,9 +1947,44 @@ def take_stock(days, mode):
     return r
 
 
-def mark_stock_used(sid, uid):
+def claim_stock(days, mode, uid):
+    """Take a key and mark it used in one IMMEDIATE transaction.
+
+    Two buyers pressing at the same millisecond can never walk away with the
+    same key: the UPDATE ... AND used=0 must affect exactly one row.
+    """
     con = db()
-    con.execute("UPDATE stock SET used=1, used_at=?, uid=? WHERE id=?",
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        for _ in range(5):
+            r = con.execute("SELECT id, key FROM stock "
+                            "WHERE days=? AND mode=? AND used=0 "
+                            "ORDER BY id ASC LIMIT 1", (days, mode)).fetchone()
+            if not r:
+                con.rollback()
+                return None
+            cur = con.execute("UPDATE stock SET used=1, used_at=?, uid=? "
+                              "WHERE id=? AND used=0",
+                              (int(time.time()), uid, r["id"]))
+            if cur.rowcount == 1:
+                con.commit()
+                return {"id": r["id"], "key": r["key"]}
+            con.rollback()
+            con.execute("BEGIN IMMEDIATE")
+        con.rollback()
+        return None
+    except Exception as e:
+        con.rollback()
+        print("[stock] %s" % e)
+        return None
+    finally:
+        con.close()
+
+
+def mark_stock_used(sid, uid):
+    """Kept for callers that already hold a row; idempotent and safe."""
+    con = db()
+    con.execute("UPDATE stock SET used=1, used_at=?, uid=? WHERE id=? AND used=0",
                 (int(time.time()), uid, sid))
     con.commit()
     con.close()
@@ -1981,10 +2033,9 @@ def do_purchase(uid, mi, pi, charge=True, verified=False):
         if not ok:
             return False, "Not enough balance. Top up first.", None
 
-    ready = take_stock(p["days"], mode["label"])
+    ready = claim_stock(p["days"], mode["label"], uid)
     if ready:
         key = ready["key"]
-        mark_stock_used(ready["id"], uid)
         con = db()
         con.execute("INSERT INTO keys(uid,days,key,cents,at,mode) VALUES(?,?,?,?,?,?)",
                     (uid, p["days"], key, p["cents"], int(time.time()), mode["label"]))
@@ -3668,6 +3719,32 @@ def pay_chat_ids():
     return ids
 
 
+_RATE = {}
+RATE_MAX = 2          # requests
+RATE_WINDOW = 1.0     # per second
+
+
+def rate_ok(uid, bucket="m", limit=RATE_MAX, window=RATE_WINDOW):
+    """2 requests/second per user per bucket. Admins are exempt."""
+    try:
+        if int(uid) in admins():
+            return True
+    except Exception:
+        pass
+    key = (int(uid), bucket)
+    now = time.time()
+    hits = [t for t in _RATE.get(key, []) if now - t < window]
+    if len(hits) >= limit:
+        _RATE[key] = hits
+        return False
+    hits.append(now)
+    _RATE[key] = hits
+    if len(_RATE) > 5000:                     # keep the dict from growing
+        for k in [k for k, v in _RATE.items() if now - max(v) > 60]:
+            _RATE.pop(k, None)
+    return True
+
+
 def handle_update(u):
     try:
         # ---- payment notification groups / channels (ABA, PayWay, PPay) ----
@@ -3736,12 +3813,8 @@ def handle_update(u):
             low = text.lower()
 
             uid0 = m["from"]["id"]
-            if uid0 not in admins():
-                key = "thr:%d" % uid0
-                prev = float(kv_get(key, "0") or 0)
-                if time.time() - prev < 0.6:
-                    return
-                kv_set(key, str(time.time()))
+            if not rate_ok(uid0, "msg"):
+                return
 
             want = kv_get("prem:wait", "") or ""
             if want and m["from"]["id"] in admins():
@@ -4219,6 +4292,9 @@ def handle_update(u):
             mid = q["message"]["message_id"]
             d = q.get("data") or ""
             cb = q["id"]
+            if not rate_ok(uid, "cb"):
+                answer(cb, "slow down")
+                return
             if d.startswith("gem_page:"):
                 if uid in admins():
                     cb_admin_gemoji(uid, cid, mid, cb, int(d.split(":")[1]))
