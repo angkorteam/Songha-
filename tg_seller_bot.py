@@ -85,6 +85,8 @@ PLANS = [
 ]
 
 # first screen of Buy Now — the products you sell
+MODE_ICONS = {"angkor": "🎮", "angkor_txr": "👑"}
+
 MODES = [
     {"key": "angkor",     "label": "ANGKOR",     "note": "",
      "cents": [200, 400, 800, 1200]},
@@ -1574,11 +1576,25 @@ def buy_text(uid):
                prem("wallet"), money(balance(uid))))
 
 
+def gicon(g):
+    plat = (g.get("platform") or "").upper()
+    if "IOS" in plat and "ANDROID" in plat:
+        return "\U0001F4F1"
+    if "IOS" in plat or "IPA" in plat:
+        return "\U0001F34E"
+    if "ANDROID" in plat or "APK" in plat:
+        return "\U0001F916"
+    if "PC" in plat or "WINDOWS" in plat:
+        return "\U0001F4BB"
+    return "\U0001F4F1"
+
+
 def buy_kb(uid):
     rows = []
     for i, m in enumerate(MODES):
-        rows.append([{"text": m["label"], "callback_data": "mode:%d" % i,
-                      "style": "success"}])
+        rows.append([{"text": "%s %s" % (MODE_ICONS.get(m["key"], "🎮"),
+                                         m["label"]),
+                      "callback_data": "mode:%d" % i, "style": "success"}])
     games = []
     if pk_ready():
         try:
@@ -1588,7 +1604,7 @@ def buy_kb(uid):
     for g in games:
         if not (g.get("packages") or []):
             continue
-        rows.append([{"text": g["name"][:32],
+        rows.append([{"text": "%s %s" % (gicon(g), g["name"][:29]),
                       "callback_data": "cat:g:%d" % g["id"], "style": "primary"}])
     if not rows or not pk_ready():
         rows.append([{"text": "🌐 Catalog not set", "callback_data": "cat:home",
@@ -3177,7 +3193,7 @@ def cat_kb():
     for g in games:
         if not (g.get("packages") or []):
             continue
-        rows.append([{"text": g["name"][:32],
+        rows.append([{"text": "%s %s" % (gicon(g), g["name"][:29]),
                       "callback_data": "cat:g:%d" % g["id"], "style": "primary"}])
     rows.append([{"text": "🏠 Menu", "callback_data": "home", "style": "danger"}])
     return rows
