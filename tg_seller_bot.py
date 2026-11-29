@@ -1198,6 +1198,10 @@ class Hook(BaseHTTPRequestHandler):
                 "usdt": bool(usdt_addr()),
                 "maintenance": maint_on(),
                 "currency": pay_currency(),
+                "pk_user": bool((os.environ.get("PK_USER")
+                                 or kv_get("cfg:pkuser", "") or "").strip()),
+                "pk_pass": bool((os.environ.get("PK_PASS")
+                                 or kv_get("cfg:pkpass", "") or "").strip()),
                 "users": users,
                 "keys": keys,
             }
@@ -1503,10 +1507,12 @@ def buy_kb(uid):
     for i, m in enumerate(MODES):
         rows.append([{"text": m["label"], "callback_data": "mode:%d" % i,
                       "style": "success"}])
-    try:
-        games = pk_games()
-    except Exception:
-        games = []
+    games = []
+    if pk_ready():
+        try:
+            games = pk_games()
+        except Exception:
+            games = []
     for g in games[:8]:
         pk = g.get("packages") or []
         if not pk:
@@ -1517,6 +1523,9 @@ def buy_kb(uid):
     if len(games) > 8:
         rows.append([{"text": "🌐 All %d games" % len(games),
                       "callback_data": "cat:home", "style": "primary"}])
+    if not rows or not pk_ready():
+        rows.append([{"text": "🌐 Catalog not set", "callback_data": "cat:home",
+                      "style": "danger"}])
     rows.append([{"text": "🏠 Menu", "callback_data": "home", "style": "danger"}])
     return rows
 
@@ -3003,8 +3012,20 @@ def pk_sell_price(pkg):
     return pk_price(pkg.get("price") or 0)
 
 
+def pk_ready():
+    return bool((os.environ.get("PK_USER") or kv_get("cfg:pkuser", "") or "").strip()
+                and (os.environ.get("PK_PASS") or kv_get("cfg:pkpass", "") or "").strip())
+
+
 def cat_text():
-    games = pk_games()
+    if not pk_ready():
+        return ("🌐 <b>Catalog</b>\n\n"
+                "Panel 2 is not connected.\n"
+                "Send <code>/pklogin Angkor Angkor25346</code> as admin.")
+    try:
+        games = pk_games()
+    except Exception as e:
+        return "🌐 <b>Catalog</b>\n\npanel error: <code>%s</code>" % esc(str(e)[:120])
     if not games:
         return "🌐 <b>Catalog</b>\n\nempty or panel unreachable."
     out = ["🌐 <b>Catalog</b>", ""]
