@@ -1557,11 +1557,13 @@ def start_buy_qr(uid, mi, pi):
 
     png = make_qr(code, amount, cur) if STATIC_KHQR else None
     text = ("🎮 <b>%s</b> · %s\n\n"
-            "Pay        <b>%s %s</b>\n"
+            "Pay        <b>%s</b>%s\n"
             "Price      <b>%s</b>\n"
             "Ref        <code>%s</code>\n\n"
             "The key arrives here automatically."
-            % (MODES[mi]["label"], p["label"], amount, cur, money(p["cents"]), code))
+            % (MODES[mi]["label"], p["label"], pay_label(amount, cur),
+               "  riel" if cur == "KHR" else "",
+               money(p["cents"]), code))
     if png:
         ui_clear(uid, keep=None)
         r = tg_photo(uid, png, text)
@@ -2102,22 +2104,39 @@ def ticker():
             print("[tick] %s" % e)
 
 
+def pay_label(amount, cur):
+    """Riel gets a sign and thousands separators so 4102 can never read as $4102."""
+    if (cur or "").upper() == "KHR":
+        try:
+            return "៛%s" % format(int(float(amount)), ",")
+        except Exception:
+            return "៛%s" % amount
+    return "$%s" % amount
+
+
 def qr_caption(uid, cents, amount, cur, code):
     """Pay this, get exactly that."""
     extra = ""
-    try:
-        if cur == "USD":
+    pay = pay_label(amount, cur)
+    if (cur or "").upper() == "USD":
+        try:
             diff = round(float(amount) - cents / 100.0, 2)
             if diff > 0:
-                extra = "\n<i>(+%s is a matching code, not credit)</i>" % money(int(round(diff * 100)))
-    except Exception:
-        pass
+                extra = ("\n<i>(+%s is a matching code, not credit)</i>"
+                         % money(int(round(diff * 100))))
+        except Exception:
+            pass
+        line = "Pay        <b>%s</b>%s\n" % (pay, extra)
+    else:
+        line = ("Pay        <b>%s</b>  riel\n"
+                "<i>Send riel only. The QR charges %s, never %s USD.</i>\n"
+                % (pay, pay, amount))
     return ("<b>Top up %s</b>\n\n"
-            "Pay        <b>%s %s</b>%s\n"
+            "%s"
             "Credit     <b>%s</b>\n"
             "Ref        <code>%s</code>\n\n"
             "%s\n%s"
-            % (money(cents), amount, cur, extra, money(cents), code,
+            % (money(cents), line, money(cents), code,
                tr(uid, "valid", TOPUP_TTL // 60), tr(uid, "auto")))
 
 
