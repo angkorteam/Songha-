@@ -2408,6 +2408,7 @@ def home_text(uid):
 
     head = prem("hi")
     head += (" <b>%s</b>" % esc(name)) if name else " <b>%s</b>" % BOT_NAME
+    head = "👋 <b>Welcome to Angkor Store</b>\n" + head
     return ("%s\n\n"
             "<blockquote>%s Balance  <code>%s</code>\n"
             "%s Online  ·  <b>%d</b> keys delivered</blockquote>\n\n"
