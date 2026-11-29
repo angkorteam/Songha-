@@ -1513,16 +1513,11 @@ def buy_kb(uid):
             games = pk_games()
         except Exception:
             games = []
-    for g in games[:8]:
-        pk = g.get("packages") or []
-        if not pk:
+    for g in games:
+        if not (g.get("packages") or []):
             continue
-        cheap = min(pk, key=lambda x: pk_sell_price(x))
-        rows.append([{"text": "%s · %s" % (g["name"][:24], money(pk_sell_price(cheap))),
+        rows.append([{"text": g["name"][:32],
                       "callback_data": "cat:g:%d" % g["id"], "style": "primary"}])
-    if len(games) > 8:
-        rows.append([{"text": "🌐 All %d games" % len(games),
-                      "callback_data": "cat:home", "style": "primary"}])
     if not rows or not pk_ready():
         rows.append([{"text": "🌐 Catalog not set", "callback_data": "cat:home",
                       "style": "danger"}])
@@ -3029,26 +3024,24 @@ def cat_text():
     if not games:
         return "🌐 <b>Catalog</b>\n\nempty or panel unreachable."
     out = ["🌐 <b>Catalog</b>", ""]
-    for g in games[:10]:
-        pk = g.get("packages") or []
-        if not pk:
+    shown = 0
+    for g in games:
+        if not (g.get("packages") or []):
             continue
-        cheap = min(pk, key=lambda x: pk_sell_price(x))
-        out.append("%s — %s" % (esc(g["name"]), money(pk_sell_price(cheap))))
+        out.append("%d. %s" % (shown + 1, esc(g["name"])))
+        shown += 1
     out.append("")
-    out.append("Pick one below.")
+    out.append("%d products. Tap one for prices." % shown)
     return "\n".join(out)
 
 
 def cat_kb():
     games = pk_games()
     rows = []
-    for g in games[:10]:
+    for g in games:
         if not (g.get("packages") or []):
             continue
-        pk = g.get("packages") or []
-        cheap = min(pk, key=lambda x: pk_sell_price(x))
-        rows.append([{"text": "%s · %s" % (g["name"][:26], money(pk_sell_price(cheap))),
+        rows.append([{"text": g["name"][:32],
                       "callback_data": "cat:g:%d" % g["id"], "style": "primary"}])
     rows.append([{"text": "🏠 Menu", "callback_data": "home", "style": "danger"}])
     return rows
