@@ -2782,10 +2782,12 @@ def payway_poll():
         if st is None:
             continue
         act = st["action"]
-        if act in ("request_qr", "", "wait_for_pay"):
+        # normal intermediate states -- stay quiet, the customer is mid-flow
+        if act in ("request_qr", "", "wait_for_pay", "wait_for_payment",
+                   "scanned", "scan", "pending", "processing", "in_progress"):
             continue
         if act in ("success", "paid", "completed", "payment_success",
-                   "transaction_completed"):
+                   "transaction_completed", "approved", "settled"):
             con = db()
             cur = con.execute("UPDATE topups SET status='paid' WHERE code=? AND status='wait'",
                               (code,))
@@ -2801,9 +2803,14 @@ def payway_poll():
                                t["qr_mid"], code)
                 print("[pw] credited %s (%s)" % (code, act))
         else:
+            # one line per (code, action), never once per tick
             print("[pw] %s action=%s" % (code, act))
+            seen = "pw_seen:%s:%s" % (code, act)
+            if kv_get(seen):
+                continue
+            kv_set(seen, "1")
             for a in admins():
-                send(a, "💳 PayWay %s: <code>%s</code>\n%s" % (code, act, st["raw"]))
+                send(a, "💳 PayWay <code>%s</code>: %s" % (code, esc(act)))
 
 
 def start_topup(uid, cents):
