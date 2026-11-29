@@ -64,7 +64,7 @@ except OSError:
     pass
 BOT_NAME = "ANGKOR ETERNAL"
 SUPPORT = "@AngkorExternal"
-PAY_LINK = "https://link.payway.com.kh/ABAPAYrz590529r"   # open amount, KHR
+PAY_LINK = "https://link.payway.com.kh/ABAPAYDW591330w"   # hosted ABA page
 PAY_QR_FILE = ""                                          # optional static KHQR png
 STATIC_KHQR = ("00020101021130510016abaakhppxxx@abaa01151260212013635580208ABA Bank52047832"
                "53031165802KH5925X4 GAMING FF by S.CHEI kh6010PHNOM PENH624268380010PAYWAY@ABA"
@@ -1552,10 +1552,10 @@ def start_buy_qr(uid, mi, pi):
             "Pay        <b>%s</b>%s\n"
             "Price      <b>%s</b>\n"
             "Ref        <code>%s</code>\n\n"
-            "The key arrives here automatically."
+            "The key arrives here automatically.%s"
             % (MODES[mi]["label"], p["label"], pay_label(amount, cur),
                "  riel" if cur == "KHR" else "",
-               money(p["cents"]), code))
+               money(p["cents"]), code, pay_link_line()))
     if png:
         ui_clear(uid, keep=None)
         r = tg_photo(uid, png, text)
@@ -2096,6 +2096,12 @@ def ticker():
             print("[tick] %s" % e)
 
 
+def pay_link_line():
+    if not PAY_LINK:
+        return ""
+    return '\n\n💳 <a href="%s">Pay with ABA</a>' % PAY_LINK
+
+
 def pay_label(amount, cur):
     """Riel gets a sign and thousands separators so 4102 can never read as $4102."""
     if (cur or "").upper() == "KHR":
@@ -2127,9 +2133,10 @@ def qr_caption(uid, cents, amount, cur, code):
             "%s"
             "Credit     <b>%s</b>\n"
             "Ref        <code>%s</code>\n\n"
-            "%s\n%s"
+            "%s\n%s%s"
             % (money(cents), line, money(cents), code,
-               tr(uid, "valid", TOPUP_TTL // 60), tr(uid, "auto")))
+               tr(uid, "valid", TOPUP_TTL // 60), tr(uid, "auto"),
+               pay_link_line()))
 
 
 def binance_keys():
