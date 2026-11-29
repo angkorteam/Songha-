@@ -3601,31 +3601,62 @@ def sc_balance():
     return m.group(1).strip() if m else None
 
 
-def sc_generate(hours, devices=1, game="FREEFIRE"):
-    """Buy one key. Costs real money on the panel -- call it deliberately."""
+def sc_keys(page_len=1):
+    """Newest keys from the DataTables JSON endpoint (client-side render)."""
     import urllib.parse
     op = sc_login()
+    names = ["id", "game", "user_key", "devices", "duration", "expired",
+             "health_score"]
+    params = [("draw", "1"), ("start", "0"), ("length", str(page_len)),
+              ("order[0][column]", "0"), ("order[0][dir]", "desc"),
+              ("search[value]", "")]
+    for i, nm in enumerate(names):
+        params += [("columns[%d][data]" % i, nm),
+                   ("columns[%d][name]" % i, nm),
+                   ("columns[%d][searchable]" % i, "true"),
+                   ("columns[%d][orderable]" % i, "true"),
+                   ("columns[%d][search][value]" % i, ""),
+                   ("columns[%d][search][regex]" % i, "false")]
+    url = SC_BASE + "/keys/api?" + urllib.parse.urlencode(params)
+    req = urllib.request.Request(url, headers={
+        "X-Requested-With": "XMLHttpRequest", "Accept": "application/json",
+        "Referer": SC_BASE + "/keys"})
+    with op.open(req, timeout=25) as r:
+        return json.loads(r.read().decode("utf-8", "replace"))
+
+
+def sc_generate(hours, devices=1, game="FREEFIRE"):
+    """Generate one key and return it. Spends real money on the panel."""
+    import urllib.parse
+    before = sc_keys(1)
+    top_before = str(((before.get("data") or [{}])[0] or {}).get("id") or "0")
+
+    op = sc_login()
     page = op.open(SC_BASE + "/keys/generate", timeout=20).read().decode("utf-8", "replace")
-    m = re.search(r'name="csrf-token"\s+content="([^"]+)"', page) \
-        or re.search(r'name="csrf-token" content="([^"]+)"', page)
+    m = re.search(r'name="csrf-token"\s+content="([^"]+)"', page)
     if not m:
         raise RuntimeError("panel3: no csrf on generate page")
     form = urllib.parse.urlencode({
         "csrf_test_name": m.group(1), "game": game, "duration": str(hours),
         "max_devices": str(devices), "loopcount": "1",
-    }).encode()
-    res = op.open(urllib.request.Request(
+            }).encode()
+    raw = op.open(urllib.request.Request(
         SC_BASE + "/keys/generate", data=form, method="POST",
         headers={"Content-Type": "application/x-www-form-urlencoded",
                  "Referer": SC_BASE + "/keys/generate"}), timeout=30).read().decode("utf-8", "replace")
-    key = None
-    for pat in (r">\s*([A-Z]{2,6}-[A-Z0-9]{4,}(?:-[A-Z0-9]{4,}){1,4})\s*<",
-                r"\b([A-Z]{2,6}-[A-Z0-9]{5,}-[A-Z0-9]{5,}(?:-[A-Z0-9]{4,})*)\b"):
-        mm = re.search(pat, res)
-        if mm:
-            key = mm.group(1)
-            break
-    return key, res
+
+    for attempt in range(3):
+        time.sleep(1.5)
+        try:
+            after = sc_keys(3)
+        except Exception:
+            continue
+        rows = after.get("data") or []
+        fresh = [r for r in rows if str(r.get("id")) != top_before]
+        if fresh:
+            row = fresh[0]
+            return row.get("user_key"), row
+    return None, raw
 
 
 def start_topup(uid, cents):
