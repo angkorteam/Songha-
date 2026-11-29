@@ -54,9 +54,13 @@ def crc16(payload):
 
 
 def make(payload, amount, currency="USD"):
-    """Return a new QR payload charging exactly `amount`."""
+    """Return a new QR payload charging exactly `amount`.
+
+    Currency tag: ABA PayWay itself emits 840 for USD (ISO 4217). The older
+    Bakong code 116 made the ABA app fall back to the merchant account's riel.
+    """
     pairs = tlv_parse(payload)
-    cur = "116" if currency.upper() == "USD" else "410"
+    cur = "840" if currency.upper() == "USD" else "410"
 
     out = []
     seen = set()
