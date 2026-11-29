@@ -2488,83 +2488,30 @@ def cb_mode(uid, chat_id, mid, mi, cb):
         show(uid, mid, head, kb)
 
 def cb_plan(uid, chat_id, mid, mi, idx, cb):
-    if not (0 <= mi < len(MODES)) or not (0 <= idx < len(PLANS)):
+    """One purchase path only -- do_purchase owns price, stock and supplier."""
+    if not (0 <= mi < len(MODES)) or not (0 <= idx < len(plans_for(mi))):
         answer(cb, "bad plan")
         return
-    mode = MODES[mi]
-    p = PLANS[idx]
-    bal = balance(uid)
-    if bal < p["cents"]:
+    p = plans_for(mi)[idx]
+    if balance(uid) < p["cents"]:
         answer(cb, "Not enough balance")
         show(uid, mid,
-             "<b>%s</b> · %s\n\n💳 Wallet <b>%s</b>\nShort <b>%s</b>\n\nTop up first."
-             % (mode["label"], p["label"], money(bal), money(p["cents"] - bal)),
-             [[{"text": "🔝 Top Up", "callback_data": "topup"}],
-              [{"text": "⬅ Menu", "callback_data": "home"}]])
+             "<b>%s</b> · %s\n\n%s Wallet <code>%s</code>\n"
+             "Short <code>%s</code>\n\nTop up first."
+             % (esc(MODES[mi]["label"]), p["label"], prem("wallet"),
+                money(balance(uid)), money(p["cents"] - balance(uid))),
+             [[{"text": "Top Up", "callback_data": "topup", "style": "success"}],
+              [{"text": "Menu", "callback_data": "home", "style": "danger"}]])
         return
-
-    con = db()
-    try:
-        cur = con.execute("UPDATE users SET balance=balance-? WHERE uid=? AND balance>=?",
-                          (p["cents"], uid, p["cents"]))
-        con.commit()
-        ok = cur.rowcount == 1
-    except Exception as e:
-        con.rollback()
-        ok = False
-        print("[buy] %s" % e)
-    finally:
-        con.close()
-    if not ok:
-        answer(cb, "Not enough balance")
+    answer(cb, "Minting...")
+    ok, msg, key = do_purchase(uid, mi, idx, charge=True)
+    if ok:
+        ui_clear(uid, keep=None)
+        send(uid, key, kb_menu(uid))
         return
-
-    answer(cb, "Minting…")
-    ready = take_stock(p["days"], mode["label"])
-    if ready:
-        key = ready["key"]
-        mark_stock_used(ready["id"], uid)
-        con = db()
-        con.execute("INSERT INTO keys(uid,days,key,cents,at,mode) VALUES(?,?,?,?,?,?)",
-                    (uid, p["days"], key, p["cents"], int(time.time()), mode["label"]))
-        con.commit()
-        con.close()
-        for a in admins():
-            send(a, "📦 From stock: %s to <code>%d</code> (0 credits)"
-                 % (money(p["cents"]), uid))
-        return True, key_screen(uid, key, mode["label"], p["days"], balance(uid),
-                                "K%04d" % (int(time.time()) % 10000), p["cents"]), key
-
-    st, body = panel_mint(p["days"], "tg:%d:%s" % (uid, mode["key"]),
-                          "tg-%d-%d" % (uid, int(time.time() * 1000)))
-    if not (body.get("success") and body.get("key")):
-        if charge:
-            con = db()
-            con.execute("UPDATE users SET balance=balance+? WHERE uid=?", (p["cents"], uid))
-            con.commit()
-            con.close()
-        err = body.get("error") or body.get("message") or "unknown"
-        show(uid, mid, "Mint failed, refunded.\n%s" % esc(err),
-             [[{"text": "⬅ Menu", "callback_data": "home"}]])
-        for a in admins():
-            send(a, "Mint failed for <code>%d</code>: %s" % (uid, esc(str(err))))
-        return
-
-    key = body["key"].get("license_key") or body["key"].get("key")
-    con = db()
-    con.execute("INSERT INTO keys(uid,days,key,cents,at,mode) VALUES(?,?,?,?,?,?)",
-                (uid, p["days"], key, p["cents"], int(time.time()), mode["label"]))
-    con.commit()
-    con.close()
-
-    show(uid, mid,
-         "<b>Key ready</b>\n\n<code>%s</code>\n\n%s · %d day(s)\n💳 Wallet <b>%s</b>"
-         % (esc(key), mode["label"], p["days"], money(balance(uid))),
-         [[{"text": "🔎 My Order", "callback_data": "orders"}],
-          [{"text": "🏠 Menu", "callback_data": "home"}]])
-    for a in admins():
-        send(a, "Sold %s %s to <code>%d</code>"
-             % (money(p["cents"]), mode["label"], uid))
+    show(uid, mid, "❌ %s" % esc(str(msg)[:200]),
+         [[{"text": "Top Up", "callback_data": "topup", "style": "success"}],
+          [{"text": "Menu", "callback_data": "home", "style": "danger"}]])
 
 
 def cb_topup(uid, chat_id, mid, cb):
