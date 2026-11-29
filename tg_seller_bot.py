@@ -3636,10 +3636,22 @@ def sc_generate(hours, devices=1, game="FREEFIRE"):
     m = re.search(r'name="csrf-token"\s+content="([^"]+)"', page)
     if not m:
         raise RuntimeError("panel3: no csrf on generate page")
-    form = urllib.parse.urlencode({
-        "csrf_test_name": m.group(1), "game": game, "duration": str(hours),
-        "max_devices": str(devices), "loopcount": "1",
-            }).encode()
+    fields = {"csrf_test_name": m.group(1), "game": game,
+              "duration": str(hours), "max_devices": str(devices),
+              "loopcount": "1"}
+    custom = (os.environ.get("SC_CUSTOM") or kv_get("cfg:sccustom", "") or "").strip()
+    if custom:
+        # a bare prefix collides on the second mint -- always add a unique tail
+        import secrets as _sec
+        alpha = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+        tail = "".join(_sec.choice(alpha) for _ in range(4))
+        custom = (custom[:11] + "-" + tail)[:16]
+    if 4 <= len(custom) <= 16:
+        # the site's own toggle: check present (empty), cuslicense = key,
+        # custominput = the literal word "custom"
+        fields.update({"check": "", "cuslicense": custom,
+                       "custominput": "custom"})
+    form = urllib.parse.urlencode(fields).encode()
     raw = op.open(urllib.request.Request(
         SC_BASE + "/keys/generate", data=form, method="POST",
         headers={"Content-Type": "application/x-www-form-urlencoded",
@@ -4126,6 +4138,23 @@ def handle_update(u):
                     send(m["chat"]["id"], "🕵️ panel3: %s" % esc(note))
                 else:
                     send(m["chat"]["id"], "usage: /sclogin <user> <pass>")
+            elif low.startswith("/sckey"):
+                if m["from"]["id"] not in admins():
+                    return
+                args = parts[1:]
+                if args and 4 <= len(args[0]) <= 16:
+                    kv_set("cfg:sccustom", args[0])
+                    send(m["chat"]["id"], "🕵️ custom key set: <code>%s</code>"
+                         % esc(args[0]))
+                elif args and args[0].lower() == "off":
+                    kv_set("cfg:sccustom", "")
+                    send(m["chat"]["id"], "🕵️ custom key cleared")
+                else:
+                    cur = (kv_get("cfg:sccustom", "") or "off")
+                    send(m["chat"]["id"],
+                         "🕵️ custom key: <code>%s</code>\n\n"
+                         "Set: /sckey ANGKOR   (4-16 chars)\n"
+                         "Off: /sckey off" % esc(cur))
             elif low.startswith("/scbal"):
                 if m["from"]["id"] in admins():
                     try:
