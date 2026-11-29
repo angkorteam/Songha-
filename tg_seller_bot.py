@@ -394,6 +394,37 @@ def set_lang(uid, code):
         kv_set("lang:%d" % uid, code)
 
 
+PREM_SLOTS = {
+    "hi": "\U0001F44B", "wallet": "\U0001F4B3", "online": "\U0001F7E2",
+    "key": "\U0001F511", "buy": "\U0001F6D2", "topup": "\U0001F4B5",
+    "check": "\u2705", "fire": "\U0001F525", "crown": "\U0001F451",
+    "gift": "\U0001F381", "clock": "\u23F3", "box": "\U0001F4E6",
+}
+
+
+def prem(slot):
+    """Premium (custom) emoji when the admin stored an id, plain emoji otherwise.
+
+    Inline keyboard labels cannot carry custom emoji -- only message text can.
+    """
+    ch = PREM_SLOTS.get(slot, "\u2728")
+    try:
+        eid = (kv_get("prem:%s" % slot, "") or "").strip()
+    except Exception:
+        eid = ""
+    if eid.isdigit():
+        return '<tg-emoji emoji-id="%s">%s</tg-emoji>' % (eid, ch)
+    return ch
+
+
+def prem_status():
+    rows = []
+    for slot, ch in PREM_SLOTS.items():
+        eid = (kv_get("prem:%s" % slot, "") or "").strip()
+        rows.append("%s <code>%s</code> %s" % (ch, slot, "✅" if eid else "—"))
+    return "\n".join(rows)
+
+
 def tr(uid, key, *args):
     tbl = table().get(lang_of(uid), T["en"])
     s = tbl.get(key) or T["en"].get(key) or key
@@ -1698,12 +1729,12 @@ def deliver_buy(buy):
 
 def key_screen(uid, key, mode_label, days, wallet_cents, order_no=None, price_cents=None):
     """The delivery card. One place, so the preview matches the real thing."""
-    plan_line = "🎮 <b>%s</b> · %d days" % (mode_label, days)
+    plan_line = "%s <b>%s</b> · %d days" % (prem("buy"), mode_label, days)
     if price_cents:
         plan_line += " — %s" % money(price_cents)
-    lines = ["✅ <b>Key ready</b>", "", plan_line,
-             "🔑 <code>%s</code>" % esc(key), "",
-             "💼 %s" % money(wallet_cents)]
+    lines = ["%s <b>Key ready</b>" % prem("check"), "", plan_line,
+             "%s <code>%s</code>" % (prem("key"), esc(key)), "",
+             "%s %s" % (prem("wallet"), money(wallet_cents))]
     if order_no:
         lines.append("🧾 #%s" % esc(order_no))
     lines += ["", "⏳ The timer starts when you activate it.",
@@ -2063,10 +2094,11 @@ def home_text(uid):
     name = ""
     if row:
         name = row["first_name"] or row["username"] or ""
-    hi = ("👋 <b>%s</b>\n\n" % esc(name)) if name else ""
-    return ("%s💳 <b>%s</b>\n\n"
-            "🟢 Online · %d keys delivered\n"
-            "%s" % (hi, money(balance(uid)), sold, tr(uid, "tagline")))
+    hi = ("%s <b>%s</b>\n\n" % (prem("hi"), esc(name))) if name else ""
+    return ("%s%s <b>%s</b>\n\n"
+            "%s Online · %d keys delivered\n"
+            "%s" % (hi, prem("wallet"), money(balance(uid)), prem("online"),
+                    sold, tr(uid, "tagline")))
 
 
 def cb_home(uid, chat_id, mid, cb):
@@ -3514,6 +3546,24 @@ def handle_update(u):
                     return
                 kv_set(key, str(time.time()))
 
+            want = kv_get("prem:wait", "") or ""
+            if (want and m["from"]["id"] in admins()
+                    and m.get("entities")):
+                slot = want.split("|")[0]
+                for e in m.get("entities") or []:
+                    if e.get("type") == "custom_emoji" and e.get("custom_emoji_id"):
+                        kv_set("prem:%s" % slot, e["custom_emoji_id"])
+                        kv_set("prem:wait", "")
+                        try:
+                            tg("deleteMessage", {"chat_id": m["chat"]["id"],
+                                                 "message_id": m["message_id"]})
+                        except Exception:
+                            pass
+                        send(m["chat"]["id"],
+                             "✅ slot <code>%s</code> is now premium\n%s"
+                             % (esc(slot), prem(slot)))
+                        return
+
             if (m["from"]["id"] in admins() and m.get("document")
                     and "restore" in (" ".join([low, (m.get("caption") or "").lower()]))):
                 return restore_db(m)
@@ -3535,6 +3585,25 @@ def handle_update(u):
                 h_help(m)
             elif low.startswith("/catalog"):
                 replace_inline(m["from"]["id"], cat_text(), cat_kb())
+            elif low.startswith("/prem"):
+                if m["from"]["id"] not in admins():
+                    return
+                args = parts[1:]
+                if args and args[0].lower() in PREM_SLOTS:
+                    kv_set("prem:wait", args[0].lower())
+                    send(m["chat"]["id"],
+                         "Now send the premium emoji for <code>%s</code> "
+                         "as a single message.\n\n"
+                         "Slots:\n%s" % (esc(args[0].lower()), prem_status()))
+                elif args and args[0].lower() == "off":
+                    for slot in PREM_SLOTS:
+                        kv_set("prem:%s" % slot, "")
+                    send(m["chat"]["id"], "premium emoji cleared")
+                else:
+                    send(m["chat"]["id"],
+                         "🎨 <b>Premium emoji</b>\n\n%s\n\n"
+                         "Set one: <code>/prem hi</code>\n"
+                         "Clear all: <code>/prem off</code>" % prem_status())
             elif low.startswith("/pklogin"):
                 if m["from"]["id"] not in admins():
                     return
