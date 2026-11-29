@@ -1019,10 +1019,24 @@ def handle_payment(payload, ref=None):
     if amount is None:
         return {"ok": False, "error": "no_amount"}
 
+    # The merchant account settles in riel, so ABA reports KHR no matter what
+    # the QR asked for. Convert back to dollars before matching, with a small
+    # tolerance because the bank rate drifts a few riel from ours.
+    conv = False
+    if (currency or "").upper() == "KHR":
+        try:
+            amount = "%.2f" % (float(amount) / float(KHR_RATE))
+            currency = "USD"
+            conv = True
+        except (TypeError, ValueError):
+            pass
+
     expire_topups()
     con = db()
     rows = con.execute("SELECT * FROM topups WHERE status='wait' ORDER BY id ASC").fetchall()
+    tol = 0.021 if conv else 0.005
     hit = None
+    best_d = None
     for r in rows:
         got = r["pay_amount"] or (str(r["pay_khr"]) if r["pay_khr"] else None)
         cur = (r["pay_currency"] or "KHR").upper()
@@ -1031,27 +1045,30 @@ def handle_payment(payload, ref=None):
         if currency and currency != cur:
             continue
         try:
-            if abs(float(got) - float(amount)) < 0.005:
-                hit = r
-                break
+            d = abs(float(got) - float(amount))
         except ValueError:
             if str(got) == str(amount):
                 hit = r
                 break
+            continue
+        if d < tol and (best_d is None or d < best_d):
+            hit, best_d = r, d
     if not hit:
         con.close()
         # is it a QR purchase?
         con = db()
         brows = con.execute("SELECT * FROM buys WHERE status='wait' ORDER BY id ASC").fetchall()
         bhit = None
+        best_b = None
         for r in brows:
             try:
-                if ((currency or r["pay_currency"]) == r["pay_currency"]
-                        and abs(float(r["pay_amount"]) - float(amount)) < 0.005):
-                    bhit = r
-                    break
+                if (currency or r["pay_currency"]) != r["pay_currency"]:
+                    continue
+                d = abs(float(r["pay_amount"]) - float(amount))
             except Exception:
                 continue
+            if d < tol and (best_b is None or d < best_b):
+                bhit, best_b = r, d
         if bhit:
             cur2 = con.execute("UPDATE buys SET status='paid' WHERE id=? AND status='wait'",
                                (bhit["id"],))
@@ -2688,6 +2705,10 @@ def start_topup(uid, cents):
                     print("[qr] register: %s" % e)
             return
 
+    # QR switched off: the text screen is the whole answer, not a failure
+    if not qr_on():
+        replace(uid, text, kb_topup(uid))
+        return
     replace(uid, text + "\n\nQR failed to render. Send the amount again "
                          "or use /start.", kb_topup(uid))
 
