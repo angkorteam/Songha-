@@ -2868,6 +2868,17 @@ def handle_update(u):
                 h_help(m)
             elif low.startswith("/mykeys"):
                 h_mykeys(m)
+            elif low.startswith("/maint"):
+                if m["from"]["id"] not in admins():
+                    return
+                arg = parts[1].lower() if len(parts) > 1 else ""
+                if arg in ("on", "1", "true"):
+                    kv_set("cfg:maintenance", "1")
+                elif arg in ("off", "0", "false"):
+                    kv_set("cfg:maintenance", "0")
+                send(m["chat"]["id"],
+                     "🛠 maintenance <b>%s</b>\n\nUse /maint on or /maint off."
+                     % ("ON" if maint_on() else "OFF"))
             elif low.startswith("/stock"):
                 h_stock(m)
             elif low.startswith("/backup"):
