@@ -69,9 +69,7 @@ PAY_QR_FILE = ""                                          # optional static KHQR
 STATIC_KHQR = ("00020101021130510016abaakhppxxx@abaa01151260212013635580208ABA Bank52047832"
                "53031165802KH5925X4 GAMING FF by S.CHEI kh6010PHNOM PENH624268380010PAYWAY@ABA"
                "0107160744202090321340306304E630")
-QR_CURRENCY = "KHR"         # default: charge in riel, the currency the
-                            # merchant account actually holds, so ABA never
-                            # converts at its own rate. /currency usd to switch.
+QR_CURRENCY = "USD"         # hard USD. No riel QR is ever built.
 MERCHANT = "X4 GAMING FF by S.CHEI kh"
 BANNER_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "banner.png")
 KHR_RATE = 4100
@@ -943,21 +941,18 @@ def topup_amount(cents, code):
 
 
 def pay_currency():
-    """KHR or USD. Whatever the QR charges must be what the bot expects back."""
-    v = (kv_get("cfg:currency") or QR_CURRENCY or "KHR").strip().upper()
-    return v if v in ("KHR", "USD") else "KHR"
+    """Always USD. A riel QR gets quoted as thousands of dollars on scan."""
+    return "USD"
 
 
 def topup_payable(cents, code, bump=0):
     """(amount string, currency) the buyer must send for this top-up.
-    Small tail by default; it grows one cent at a time only on a clash."""
-    n = int(code[1:])
-    tail = ((n % 9) + 1 + bump)
-    tail = ((tail - 1) % 99) + 1
-    if pay_currency() == "USD":
-        return "%.2f" % (cents / 100.0 + tail / 100.0), "USD"
-    base = int(round(cents / 100.0 * KHR_RATE))
-    return str(base + tail), "KHR"
+
+    The first buyer pays the price exactly ($1.00). Each clash on an open
+    top-up adds a cent ($1.01, $1.02 ...) so two payments never look alike.
+    """
+    tail = bump % 100
+    return "%.2f" % (cents / 100.0 + tail / 100.0), "USD"
 
 
 def free_amount(cents, code):
@@ -1544,10 +1539,7 @@ def start_buy_qr(uid, mi, pi):
     n = con.execute("SELECT COUNT(*) c FROM buys").fetchone()["c"] + 1
     code = "B%04d" % n
     # a purchase is charged at the exact price — the tail belongs to top-ups only
-    if pay_currency() == "USD":
-        amount, cur = "%.2f" % (p["cents"] / 100.0), "USD"
-    else:
-        amount, cur = str(int(round(p["cents"] / 100.0 * KHR_RATE))), "KHR"
+    amount, cur = "%.2f" % (p["cents"] / 100.0), "USD"
     con.execute("INSERT INTO buys(uid,mi,pi,cents,pay_amount,pay_currency,code,status,deadline,created) "
                 "VALUES(?,?,?,?,?,?,?,'wait',?,?)",
                 (uid, mi, pi, p["cents"], amount, cur, code,
@@ -2695,9 +2687,9 @@ def cb_tu(uid, chat_id, mid, idx, cb):
 
 
 def make_qr(code, amount, currency):
-    # tag 53 must match the amount we recorded, or the payment never matches
-    currency = (currency or pay_currency()).upper()
-    if currency == "USD" and isinstance(amount, str) and "." not in amount:
+    # tag 53 = 116 always. A 410 (riel) QR is what produced "$4,102" on scan.
+    currency = "USD"
+    if isinstance(amount, str) and "." not in amount:
         amount = "%.2f" % float(amount)
     try:
         import khqr as khqr_mod
@@ -2905,15 +2897,10 @@ def handle_update(u):
             elif low.startswith("/currency"):
                 if m["from"]["id"] not in admins():
                     return
-                arg = parts[1].lower() if len(parts) > 1 else ""
-                if arg in ("usd", "khr"):
-                    kv_set("cfg:currency", arg.upper())
                 send(m["chat"]["id"],
-                     "💵 charge currency: <b>%s</b>\n\n"
-                     "Use /currency khr or /currency usd.\n"
-                     "It must match the currency your ABA account holds, "
-                     "or ABA converts on scan and the amount no longer matches."
-                     % pay_currency())
+                     "💵 charge currency: <b>USD</b> (locked)\n\n"
+                     "Riel QR is disabled. Prices are charged at face value: "
+                     "$1.00, $3.00, $5.00, $10.00.")
             elif low.startswith("/maint"):
                 if m["from"]["id"] not in admins():
                     return
