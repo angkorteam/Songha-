@@ -428,6 +428,10 @@ def prem_file():
     return _PREM_FILE["data"]
 
 
+# Telegram answers 400 DOCUMENT_INVALID for custom_emoji entities sent by a
+# bot, so every <tg-emoji> tag is refused. Flip to True only if a future Bot API
+# release allows it.
+PREM_ON = False
 PREM_LIMIT = 3
 _prem_state = {"n": 0, "t": 0.0}
 
@@ -445,7 +449,7 @@ def prem(slot):
         eid = ""
     if not eid:
         eid = (prem_file().get(slot) or "").strip()
-    if not eid.isdigit():
+    if not PREM_ON or not eid.isdigit():
         return ch
     now = time.time()
     if now - _prem_state["t"] > 1.5:
