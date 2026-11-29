@@ -2160,12 +2160,18 @@ def cb_mode(uid, chat_id, mid, mi, cb):
         return
     m = MODES[mi]
     answer(cb)
-    head = "<b>%s</b>" % m["label"]
+    head = "%s <b>%s</b>" % (prem("buy"), m["label"])
     if m["note"]:
         head += " · " + m["note"]
-    show(uid, mid,
-         head + "\n💳 Wallet <b>%s</b>\n\nChoose duration." % money(balance(uid)),
-         plans_kb(mi))
+    head += ("\n%s Wallet <b>%s</b>\n\nChoose duration."
+             % (prem("wallet"), money(balance(uid))))
+    img = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                       "mode_%s.png" % m["key"])
+    kb = plans_kb(mi)
+    if os.path.exists(img):
+        replace(uid, head, kb, media=img)
+    else:
+        show(uid, mid, head, kb)
 
 
 def cb_plan(uid, chat_id, mid, mi, idx, cb):
