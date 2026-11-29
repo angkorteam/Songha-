@@ -4289,6 +4289,13 @@ def handle_update(u):
                             did = True
                             send(m["chat"]["id"], "🔑 panel token saved — credits: <b>%s</b>"
                                  % esc(str(got4 if got4 is not None else "?")))
+                        elif low_ln.startswith("/stockadd"):
+                            a4 = ln.split()
+                            if len(a4) >= 4 and a4[1].isdigit():
+                                ok4 = stock_add(int(a4[1]), " ".join(a4[2:-1]), a4[-1])
+                                did = True
+                                send(m["chat"]["id"], "📦 %s  %s"
+                                     % ("ok" if ok4 else "failed", esc(a4[-1][:24])))
                         elif low_ln.startswith("/pklogin"):
                             args4 = ln.split()[1:]
                             if len(args4) >= 2:
