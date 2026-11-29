@@ -3768,6 +3768,43 @@ def handle_update(u):
             elif text:
                 uid_x = m["from"]["id"]
 
+                # a pasted block can hold the token and one or more commands.
+                # Read the lines first so none of it is mistaken for a payment.
+                lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+                if uid_x in admins() and len(lines) > 1:
+                    did = False
+                    for ln in lines:
+                        low_ln = ln.lower()
+                        if ln.startswith("txr_") and " " not in ln and len(ln) >= 20:
+                            kv_set("cfg:panel_token", ln)
+                            try:
+                                me4 = panel_me()
+                                got4 = me4.get("tokens") if me4.get("success") else None
+                            except Exception:
+                                got4 = None
+                            did = True
+                            send(m["chat"]["id"], "🔑 panel token saved — credits: <b>%s</b>"
+                                 % esc(str(got4 if got4 is not None else "?")))
+                        elif low_ln.startswith("/pklogin"):
+                            args4 = ln.split()[1:]
+                            if len(args4) >= 2:
+                                kv_set("cfg:pkuser", args4[0])
+                                kv_set("cfg:pkpass", args4[1])
+                                try:
+                                    pk_token(True)
+                                    note4 = "login ok · %d games" % len(pk_games(True))
+                                except Exception as e:
+                                    note4 = "FAIL %s" % str(e)[:100]
+                                did = True
+                                send(m["chat"]["id"], "🌐 panel2: %s" % esc(note4))
+                    if did:
+                        try:
+                            tg("deleteMessage", {"chat_id": m["chat"]["id"],
+                                                 "message_id": m["message_id"]})
+                        except Exception:
+                            pass
+                        return
+
                 # an admin pasting the raw panel token is enough -- no command
                 # needed, so the token can come straight from the clipboard.
                 bare = text.strip()
@@ -3798,7 +3835,8 @@ def handle_update(u):
                             or "⬅" in text or "🏠" in text)
 
                 cur, amt = norm_amount(text)
-                if (not ui_press and uid_x in admins() and amt):
+                if (not ui_press and uid_x in admins() and amt
+                        and "/" not in text and "txr_" not in text):
                     res = handle_payment(text, "admin:%d" % uid_x)
                     send(m["chat"]["id"], "hook → <code>%s</code>"
                          % esc(json.dumps(res)[:250]))
