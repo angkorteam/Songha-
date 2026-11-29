@@ -1547,7 +1547,7 @@ def start_buy_qr(uid, mi, pi):
     con.commit()
     con.close()
 
-    png = make_qr(code, amount, cur) if STATIC_KHQR else None
+    png = make_qr(code, amount, cur) if (STATIC_KHQR and qr_on()) else None
     text = ("🎮 <b>%s</b> · %s\n\n"
             "Pay        <b>%s</b>%s\n"
             "Price      <b>%s</b>\n"
@@ -2094,6 +2094,13 @@ def ticker():
                 usdt_poll()
         except Exception as e:
             print("[tick] %s" % e)
+
+
+def qr_on():
+    """KHQR images are off unless switched on: the payer's ABA app converts a
+    $1.00 QR into the riel equivalent and the seller reads that as a riel bill.
+    The hosted PayWay page shows the dollar figure with no conversion."""
+    return (kv_get("cfg:qr") or "0").strip() == "1"
 
 
 def pay_link_line():
@@ -2658,7 +2665,7 @@ def start_topup(uid, cents):
     deadline = int(time.time()) + TOPUP_TTL
     text = qr_caption(uid, cents, amount, cur, code)
 
-    if STATIC_KHQR:
+    if STATIC_KHQR and qr_on():
         png = make_qr(code, amount, cur)
         if png:
             r = replace(uid, text, kb_topup(uid), media=png)
@@ -2901,6 +2908,19 @@ def handle_update(u):
                 h_help(m)
             elif low.startswith("/mykeys"):
                 h_mykeys(m)
+            elif low.startswith("/qr"):
+                if m["from"]["id"] not in admins():
+                    return
+                arg = parts[1].lower() if len(parts) > 1 else ""
+                if arg in ("on", "1"):
+                    kv_set("cfg:qr", "1")
+                elif arg in ("off", "0"):
+                    kv_set("cfg:qr", "0")
+                send(m["chat"]["id"],
+                     "🧾 QR image: <b>%s</b>\n\n"
+                     "Off = price + PayWay link only (no riel conversion).\n"
+                     "Use /qr on or /qr off."
+                     % ("ON" if qr_on() else "OFF"))
             elif low.startswith("/currency"):
                 if m["from"]["id"] not in admins():
                     return
