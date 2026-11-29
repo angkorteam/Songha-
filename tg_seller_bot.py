@@ -1144,6 +1144,7 @@ class Hook(BaseHTTPRequestHandler):
                 "webhook_secret": len(WEBHOOK_SECRET),
                 "binance_id": binance_id() or "",
                 "usdt": bool(usdt_addr()),
+                "maintenance": maint_on(),
                 "users": users,
                 "keys": keys,
             }
