@@ -1628,13 +1628,35 @@ def pack_ids():
     return set(ids)
 
 
+GAME_ICON_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                               "game_icons.json")
+_GAME_ICONS = {"mtime": 0, "data": {}}
+
+
+def game_icons():
+    try:
+        mt = os.path.getmtime(GAME_ICON_FILE)
+    except OSError:
+        return {}
+    if mt != _GAME_ICONS["mtime"]:
+        try:
+            with open(GAME_ICON_FILE, encoding="utf-8") as f:
+                _GAME_ICONS["data"] = json.load(f)
+            _GAME_ICONS["mtime"] = mt
+        except Exception:
+            pass
+    return _GAME_ICONS["data"]
+
+
 def icon_of(slot):
     """A real custom emoji id for an inline button icon, or ''.
 
     The DB value wins (it is validated against the pack when captured), then
     prem.json.
     """
-    for src in (lambda: kv_get("prem:%s" % slot, ""), lambda: prem_file().get(slot)):
+    for src in (lambda: kv_get("prem:%s" % slot, ""),
+                lambda: game_icons().get(slot, ""),
+                lambda: prem_file().get(slot)):
         try:
             eid = (src() or "").strip()
         except Exception:
@@ -3765,6 +3787,17 @@ def handle_update(u):
                 h_help(m)
             elif low.startswith("/catalog"):
                 replace_inline(m["from"]["id"], cat_text(), cat_kb())
+            elif low.startswith("/gameexport"):
+                if m["from"]["id"] not in admins():
+                    return
+                out = {}
+                for g in (pk_games() or []):
+                    eid = (kv_get("prem:game_%d" % g["id"], "") or "").strip()
+                    if eid:
+                        out["game_%d" % g["id"]] = {"name": g["name"], "id": eid}
+                send(m["chat"]["id"],
+                     "🎯 <b>game_icons.json</b>\n\n<code>%s</code>"
+                     % esc(json.dumps(out, ensure_ascii=False)))
             elif low.startswith("/premexport"):
                 if m["from"]["id"] not in admins():
                     return
