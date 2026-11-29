@@ -421,7 +421,8 @@ def prem_status():
     rows = []
     for slot, ch in PREM_SLOTS.items():
         eid = (kv_get("prem:%s" % slot, "") or "").strip()
-        rows.append("%s <code>%s</code> %s" % (ch, slot, "✅" if eid else "—"))
+        rows.append("%s <code>%s</code> %s"
+                    % (ch, slot, ("✅ " + eid) if eid else "—"))
     return "\n".join(rows)
 
 
@@ -3547,12 +3548,21 @@ def handle_update(u):
                 kv_set(key, str(time.time()))
 
             want = kv_get("prem:wait", "") or ""
-            if (want and m["from"]["id"] in admins()
-                    and m.get("entities")):
-                slot = want.split("|")[0]
+            if want and m["from"]["id"] in admins():
+                got_id = ""
                 for e in m.get("entities") or []:
                     if e.get("type") == "custom_emoji" and e.get("custom_emoji_id"):
-                        kv_set("prem:%s" % slot, e["custom_emoji_id"])
+                        got_id = e["custom_emoji_id"]
+                        break
+                if not got_id:
+                    st_ = m.get("sticker") or {}
+                    got_id = st_.get("custom_emoji_id") or ""
+                print("[prem] wait=%s types=%s got=%s"
+                      % (want, [e.get("type") for e in (m.get("entities") or [])],
+                         got_id))
+                if got_id:
+                        slot = want.split("|")[0]
+                        kv_set("prem:%s" % slot, got_id)
                         kv_set("prem:wait", "")
                         try:
                             tg("deleteMessage", {"chat_id": m["chat"]["id"],
