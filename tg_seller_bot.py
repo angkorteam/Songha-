@@ -426,6 +426,10 @@ def prem_file():
     return _PREM_FILE["data"]
 
 
+PREM_LIMIT = 3
+_prem_state = {"n": 0, "t": 0.0}
+
+
 def prem(slot):
     """Pack emoji from prem.json, overridden by /prem in the DB.
 
@@ -439,9 +443,16 @@ def prem(slot):
         eid = ""
     if not eid:
         eid = (prem_file().get(slot) or "").strip()
-    if eid.isdigit():
-        return '<tg-emoji emoji-id="%s">%s</tg-emoji>' % (eid, ch)
-    return ch
+    if not eid.isdigit():
+        return ch
+    now = time.time()
+    if now - _prem_state["t"] > 1.5:
+        _prem_state["n"] = 0
+    _prem_state["t"] = now
+    if _prem_state["n"] >= PREM_LIMIT:
+        return ch
+    _prem_state["n"] += 1
+    return '<tg-emoji emoji-id="%s">%s</tg-emoji>' % (eid, ch)
 
 
 def prem_status():
@@ -4009,7 +4020,22 @@ def handle_update(u):
             mid = q["message"]["message_id"]
             d = q.get("data") or ""
             cb = q["id"]
-            if d.startswith("cat:"):
+            if d.startswith("em:"):
+                if uid not in admins():
+                    answer(cb, "no")
+                else:
+                    slot = d.split(":", 1)[1]
+                    if slot == "__off":
+                        for k in PREM_SLOTS:
+                            kv_set("prem:%s" % k, "")
+                        answer(cb, "cleared")
+                        cb_admin_prem(uid, cid, mid, cb)
+                    elif slot in PREM_SLOTS:
+                        kv_set("prem:wait", slot)
+                        answer(cb, "send the emoji")
+                        send(cid, "Send the premium emoji for <code>%s</code> "
+                                  "as a single message." % esc(slot))
+            elif d.startswith("cat:"):
                 part = d.split(":")
                 if part[1] == "home":
                     answer(cb)
@@ -4028,6 +4054,8 @@ def handle_update(u):
                     replace_inline(uid, admin_panel_text(), admin_panel_kb())
                 elif part[1] == "texts":
                     cb_admin_texts(uid, cid, mid, cb)
+                elif part[1] == "prem":
+                    cb_admin_prem(uid, cid, mid, cb)
                 elif part[1] == "maint":
                     cb_admin_maint(uid, cid, mid, cb)
                 elif part[1] == "stats":
@@ -4149,6 +4177,7 @@ def admin_panel_kb():
         [{"text": "💬 Texts", "callback_data": "adm:texts", "style": "primary"},
          {"text": "🖼 Banner", "callback_data": "adm:banner", "style": "primary"}],
         [{"text": "📣 Broadcast", "callback_data": "adm:cast", "style": "primary"}],
+        [{"text": "🎨 Emoji", "callback_data": "adm:prem", "style": "success"}],
         [{"text": "🔧 Maintenance", "callback_data": "adm:maint", "style": "danger"},
          {"text": "📊 Stats", "callback_data": "adm:stats", "style": "success"}],
     ]
@@ -4229,6 +4258,26 @@ def save_override(lang, key, value):
     else:
         ovr[lang][key] = value
     kv_set("ovr:strings", json.dumps(ovr, ensure_ascii=False))
+
+
+def cb_admin_prem(uid, cid, mid, cb):
+    if uid not in admins():
+        return
+    rows = []
+    for slot, ch in PREM_SLOTS.items():
+        eid = ((kv_get("prem:%s" % slot, "") or "").strip()
+               or (prem_file().get(slot) or "").strip())
+        rows.append([{"text": "%s %s %s" % (ch, slot, "✅" if eid else "·"),
+                      "callback_data": "em:%s" % slot,
+                      "style": "success" if eid else "primary"}])
+    rows.append([{"text": "🧹 Clear all", "callback_data": "em:__off",
+                  "style": "danger"},
+                 {"text": "⬅ Back", "callback_data": "adm:home", "style": "danger"}])
+    replace_inline(uid, "🎨 <b>Emoji</b>\n\n"
+                        "Tap a slot, then send the premium emoji as one message.\n"
+                        "Telegram shows at most 3 per message.",
+                   rows)
+    answer(cb)
 
 
 def cb_admin_maint(uid, cid, mid, cb):
