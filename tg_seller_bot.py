@@ -1576,6 +1576,32 @@ def buy_text(uid):
             "<blockquote>%s Wallet  <code>%s</code></blockquote>"
             % (tr(uid, "choose_product"), prem("wallet"), money(balance(uid))))
 
+PACK_NAME = "ANGKORSTORE"
+
+
+def pack_ids():
+    """Every custom emoji id in the ANGKORSTORE pack, cached for an hour."""
+    blob = kv_get("pack:ids")
+    if blob:
+        try:
+            d = json.loads(blob)
+            if d.get("at", 0) > time.time() - 3600:
+                return set(d["ids"])
+        except Exception:
+            pass
+    ids = []
+    try:
+        r = tg("getStickerSet", {"name": PACK_NAME})
+        if r.get("ok"):
+            ids = [st["custom_emoji_id"] for st in r["result"].get("stickers", [])
+                   if st.get("custom_emoji_id")]
+    except Exception as e:
+        print("[pack] %s" % e)
+    if ids:
+        kv_set("pack:ids", json.dumps({"at": time.time(), "ids": ids}))
+    return set(ids)
+
+
 def icon_of(slot):
     """A real custom emoji id for an inline button icon, or ''.
 
@@ -1633,7 +1659,7 @@ def buy_kb(uid):
                 else "globe")
         b = {"text": g["name"][:32], "callback_data": "cat:g:%d" % g["id"],
              "style": "primary"}
-        eid = icon_of(slot)
+        eid = icon_of("game_%d" % g["id"]) or icon_of(slot)
         if eid:
             b["icon_custom_emoji_id"] = eid
         rows.append([b])
@@ -3672,6 +3698,7 @@ def handle_update(u):
                 if got_id:
                         slot = want.split("|")[0]
                         valid = set(v for v in prem_file().values() if v)
+                        valid |= pack_ids()
                         if got_id not in valid:
                             kv_set("prem:wait", "")
                             send(m["chat"]["id"],
@@ -4108,7 +4135,21 @@ def handle_update(u):
             mid = q["message"]["message_id"]
             d = q.get("data") or ""
             cb = q["id"]
-            if d.startswith("em:"):
+            if d.startswith("gem_page:"):
+                if uid in admins():
+                    cb_admin_gemoji(uid, cid, mid, cb, int(d.split(":")[1]))
+                else:
+                    answer(cb, "no")
+            elif d.startswith("gem:"):
+                if uid not in admins():
+                    answer(cb, "no")
+                else:
+                    gid = d.split(":")[1]
+                    kv_set("prem:wait", "game_%s" % gid)
+                    answer(cb, "send the emoji")
+                    send(cid, "Send the ANGKORSTORE emoji for this mode "
+                              "(id <code>%s</code>)." % esc(gid))
+            elif d.startswith("em:"):
                 if uid not in admins():
                     answer(cb, "no")
                 else:
@@ -4142,6 +4183,8 @@ def handle_update(u):
                     replace_inline(uid, admin_panel_text(), admin_panel_kb())
                 elif part[1] == "texts":
                     cb_admin_texts(uid, cid, mid, cb)
+                elif part[1] == "gem":
+                    cb_admin_gemoji(uid, cid, mid, cb, 0)
                 elif part[1] == "prem":
                     cb_admin_prem(uid, cid, mid, cb)
                 elif part[1] == "maint":
@@ -4271,7 +4314,8 @@ def admin_panel_kb():
         [{"text": "💬 Texts", "callback_data": "adm:texts", "style": "primary"},
          {"text": "🖼 Banner", "callback_data": "adm:banner", "style": "primary"}],
         [{"text": "📣 Broadcast", "callback_data": "adm:cast", "style": "primary"}],
-        [{"text": "🎨 Emoji", "callback_data": "adm:prem", "style": "success"}],
+        [{"text": "🎨 Emoji", "callback_data": "adm:prem", "style": "success"},
+         {"text": "🎯 Mode Emoji", "callback_data": "adm:gem", "style": "primary"}],
         [{"text": "🔧 Maintenance", "callback_data": "adm:maint", "style": "danger"},
          {"text": "📊 Stats", "callback_data": "adm:stats", "style": "success"}],
     ]
@@ -4371,6 +4415,39 @@ def cb_admin_prem(uid, cid, mid, cb):
                         "Tap a slot, then send the premium emoji as one message.\n"
                         "Telegram shows at most 3 per message.",
                    rows)
+    answer(cb)
+
+
+def cb_admin_gemoji(uid, cid, mid, cb, page=0):
+    if uid not in admins():
+        return
+    games = []
+    try:
+        games = pk_games()
+    except Exception:
+        games = []
+    PER = 8
+    page = max(0, min(page, max(0, (len(games) - 1) // PER)))
+    rows = []
+    for g in games[page * PER:(page + 1) * PER]:
+        eid = icon_of("game_%d" % g["id"])
+        rows.append([{"text": "%s %s" % ("✅" if eid else "·", g["name"][:26]),
+                      "callback_data": "gem:%d" % g["id"],
+                      "style": "success" if eid else "primary"}])
+    nav = []
+    if page > 0:
+        nav.append({"text": "⬅", "callback_data": "gem_page:%d" % (page - 1),
+                    "style": "primary"})
+    if (page + 1) * PER < len(games):
+        nav.append({"text": "➡", "callback_data": "gem_page:%d" % (page + 1),
+                    "style": "primary"})
+    if nav:
+        rows.append(nav)
+    rows.append([{"text": "Back", "callback_data": "adm:home", "style": "danger"}])
+    replace_inline(uid,
+                   "🎯 <b>Mode Emoji</b>  ·  page %d/%d\n\n"
+                   "Tap a mode, then send one emoji from ANGKORSTORE."
+                   % (page + 1, max(1, (len(games) + PER - 1) // PER)), rows)
     answer(cb)
 
 
