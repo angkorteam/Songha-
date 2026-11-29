@@ -495,6 +495,14 @@ def admins():
                 return ids
     except Exception:
         pass
+    raw = kv_get("cfg:admins", "") or ""
+    if raw:
+        try:
+            ids = [int(x) for x in re.split(r"[,\s]+", raw) if x]
+            if ids:
+                return ids
+        except Exception:
+            pass
     return ADMIN_IDS
 
 
@@ -591,12 +599,44 @@ def tg_anim(chat_id, path, caption, kb=None):
 
 # ============================== PANEL ==============================
 
+BOOTSTRAP_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                "bootstrap.json")
+
+
+def seed_bootstrap():
+    """Seed admin/binance ids from a committed file.
+
+    Render free keeps no disk, so every redeploy starts a fresh DB. The file
+    carries only non-secret ids; the panel token is set once with /panel.
+    """
+    try:
+        with open(BOOTSTRAP_FILE, encoding="utf-8") as f:
+            cfg = json.load(f)
+    except Exception:
+        return
+    ids = cfg.get("admins") or []
+    if ids and not (kv_get("cfg:admins", "") or "").strip():
+        kv_set("cfg:admins", ",".join(str(int(x)) for x in ids))
+    bid = str(cfg.get("binance_id") or "").strip()
+    if bid and not (kv_get("cfg:binance") or "").strip():
+        kv_set("cfg:binance", bid)
+    usdt = str(cfg.get("usdt") or "").strip()
+    if usdt and not (kv_get("cfg:usdt") or "").strip():
+        kv_set("cfg:usdt", usdt)
+
+
 def panel_token():
     env = os.environ.get("PANEL_TOKEN", "").strip()
     if env:
         return env
-    with open(PANEL_TOKEN_FILE, encoding="utf-8") as f:
-        return f.read().strip()
+    try:
+        with open(PANEL_TOKEN_FILE, encoding="utf-8") as f:
+            tok = f.read().strip()
+            if tok:
+                return tok
+    except OSError:
+        pass
+    return (kv_get("cfg:panel_token", "") or "").strip()
 
 
 def panel(path, method="GET", body=None, extra=None):
@@ -2861,6 +2901,33 @@ def handle_update(u):
                         send(m["chat"]["id"], "auto: %s\n\n"
                                               "/auto on | /auto off | /auto USDT on"
                              % json.dumps(auto_map()))
+            elif low.startswith("/panel"):
+                if m["from"]["id"] in admins():
+                    parts2 = text.split()
+                    if len(parts2) >= 2 and len(parts2[1]) >= 16:
+                        kv_set("cfg:panel_token", parts2[1].strip())
+                        try:
+                            me2 = panel_me()
+                            got = me2.get("tokens") if me2.get("success") else None
+                        except Exception:
+                            got = None
+                        tip = ("credits: %s" % got) if got is not None \
+                            else "panel did not answer -- check with /stock"
+                        try:
+                            del_msg = m["message_id"]
+                        except Exception:
+                            del_msg = None
+                        if del_msg:
+                            tg("deleteMessage", {"chat_id": m["chat"]["id"],
+                                                 "message_id": del_msg})
+                        send(m["chat"]["id"],
+                             "🔑 panel token saved. " + tip +
+                             "\n\nThe token message was deleted.")
+                    else:
+                        cur = panel_token()
+                        send(m["chat"]["id"],
+                             "🔑 Panel token: %s\n\nSet it: /panel txr_xxxxx"
+                             % ("<b>set</b>" if cur else "<b>missing</b>"))
             elif low.startswith("/binanceapi"):
                 if m["from"]["id"] in admins():
                     parts2 = text.split()
@@ -3388,6 +3455,9 @@ def run():
     write_default_strings()
     print("[*] running as @%s (%s)" % (me["result"]["username"], me["result"]["first_name"]))
     db().close()
+    seed_bootstrap()
+    if not admins():
+        print("[!] no admin configured -- /admin will not answer")
     start_webhook()
     threading.Thread(target=ticker, daemon=True).start()
     threading.Thread(target=backup_loop, daemon=True).start()
