@@ -2860,26 +2860,27 @@ def start_topup(uid, cents):
 
     if not png and STATIC_KHQR and qr_on():
         png = make_qr(code, amount, cur)
-        if png:
-            r = replace(uid, text, kb_topup(uid), media=png)
+
+    if png:
+        r = replace(uid, text, kb_topup(uid), media=png)
+        try:
+            os.remove(png)
+        except Exception:
+            pass
+        if r.get("ok"):
             try:
-                os.remove(png)
-            except Exception:
-                pass
-            if r.get("ok"):
-                try:
-                    res = r["result"]
-                    fid = res["photo"][-1]["file_id"]
-                    mid = res["message_id"]
-                    con = db()
-                    con.execute("UPDATE topups SET qr_mid=?, qr_fid=?, deadline=?, next_tick=? "
-                                "WHERE code=?",
-                                (mid, fid, deadline, int(time.time()) + 30, code))
-                    con.commit()
-                    con.close()
-                except Exception as e:
-                    print("[qr] register: %s" % e)
-            return
+                res = r["result"]
+                fid = res["photo"][-1]["file_id"]
+                mid = res["message_id"]
+                con = db()
+                con.execute("UPDATE topups SET qr_mid=?, qr_fid=?, deadline=?, next_tick=? "
+                            "WHERE code=?",
+                            (mid, fid, deadline, int(time.time()) + 30, code))
+                con.commit()
+                con.close()
+            except Exception as e:
+                print("[qr] register: %s" % e)
+        return
 
     # QR switched off: the text screen is the whole answer, not a failure
     if not qr_on():
