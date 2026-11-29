@@ -71,7 +71,9 @@ STATIC_KHQR = ("00020101021130510016abaakhppxxx@abaa01151260212013635580208ABA B
                "0107160744202090321340306304E630")
 QR_CURRENCY = "USD"         # hard USD. No riel QR is ever built.
 MERCHANT = "X4 GAMING FF by S.CHEI kh"
-BANNER_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "banner.png")
+BANNER_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "banner.jpg")
+if not os.path.exists(BANNER_FILE):
+    BANNER_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "banner.png")
 KHR_RATE = 4100
 
 PANEL_BASE = "https://140.245.202.76"
@@ -2159,6 +2161,17 @@ def replace(uid, text, kb, media=None):
         if r.get("ok"):
             try:
                 ui_save(uid, r["result"]["message_id"])
+            except Exception:
+                pass
+            return r
+        kv_set("banner_file_id", "")      # stale id (old bot / bad file)
+
+    if os.path.exists(BANNER_FILE):
+        r = tg_photo(uid, BANNER_FILE, text, kb)
+        if r.get("ok"):
+            try:
+                ui_save(uid, r["result"]["message_id"])
+                kv_set("banner_file_id", r["result"]["photo"][-1]["file_id"])
             except Exception:
                 pass
             return r
