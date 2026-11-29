@@ -2095,10 +2095,12 @@ def home_text(uid):
     name = ""
     if row:
         name = row["first_name"] or row["username"] or ""
-    hi = ("%s <b>%s</b>\n\n" % (prem("hi"), esc(name))) if name else ""
-    return ("%s%s <b>%s</b>\n\n"
+    head = prem("hi")
+    if name:
+        head += " <b>%s</b>" % esc(name)
+    return ("%s\n\n%s <b>%s</b>\n\n"
             "%s Online · %d keys delivered\n"
-            "%s" % (hi, prem("wallet"), money(balance(uid)), prem("online"),
+            "%s" % (head, prem("wallet"), money(balance(uid)), prem("online"),
                     sold, tr(uid, "tagline")))
 
 
