@@ -146,11 +146,26 @@ def load_secret():
                 return v
     except OSError:
         pass
+    # Render throws the file away on redeploy, the DB is restore-able, so the
+    # secret lives there too and the callback URL stays the same.
+    try:
+        v = (kv_get("cfg:secret", "") or "").strip()
+        if len(v) >= 24:
+            return v
+    except Exception:
+        pass
     import secrets as _secrets
     v = _secrets.token_urlsafe(24)
-    with open(SECRET_FILE, "w", encoding="utf-8") as f:
-        f.write(v)
-    print("[hook] new secret written to", SECRET_FILE)
+    try:
+        with open(SECRET_FILE, "w", encoding="utf-8") as f:
+            f.write(v)
+    except OSError:
+        pass
+    try:
+        kv_set("cfg:secret", v)
+    except Exception:
+        pass
+    print("[hook] new secret generated")
     return v
 
 
@@ -601,6 +616,19 @@ def tg_anim(chat_id, path, caption, kb=None):
 
 BOOTSTRAP_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 "bootstrap.json")
+
+
+def ensure_secret():
+    """Keep one callback secret across redeploys via the DB."""
+    global WEBHOOK_SECRET
+    try:
+        v = (kv_get("cfg:secret", "") or "").strip()
+    except Exception:
+        return
+    if len(v) >= 24:
+        WEBHOOK_SECRET = v
+        return
+    kv_set("cfg:secret", WEBHOOK_SECRET)
 
 
 def seed_bootstrap():
@@ -2928,6 +2956,17 @@ def handle_update(u):
                 h_help(m)
             elif low.startswith("/mykeys"):
                 h_mykeys(m)
+            elif low.startswith("/hookurl"):
+                if m["from"]["id"] not in admins():
+                    return
+                base = (os.environ.get("RENDER_EXTERNAL_URL")
+                        or "https://angkor.onrender.com").rstrip("/")
+                send(m["chat"]["id"],
+                     "🔗 <b>Payment callback URL</b>\n\n"
+                     "<code>%s/hook?key=%s</code>\n\n"
+                     "Paste this into the PayWay / ABA merchant callback field.\n"
+                     "It answers JSON and credits the matching top-up."
+                     % (base, WEBHOOK_SECRET))
             elif low.startswith("/qr"):
                 if m["from"]["id"] not in admins():
                     return
@@ -3575,6 +3614,7 @@ def run():
     print("[*] running as @%s (%s)" % (me["result"]["username"], me["result"]["first_name"]))
     db().close()
     seed_bootstrap()
+    ensure_secret()
     if not admins():
         print("[!] no admin configured -- /admin will not answer")
     start_webhook()
