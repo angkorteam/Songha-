@@ -64,7 +64,7 @@ except OSError:
     pass
 BOT_NAME = "ANGKOR ETERNAL"
 SUPPORT = "@AngkorExternal"
-PAY_LINK = "https://link.payway.com.kh/ABAPAYDW591330w"   # hosted ABA page
+PAY_LINK = ""                        # no hosted page -- QR only
 PAY_QR_FILE = ""                                          # optional static KHQR png
 STATIC_KHQR = ("00020101021130510016abaakhppxxx@abaa01151260212013635580208ABA Bank52047832"
                "53031165802KH5925X4 GAMING FF by S.CHEI kh6010PHNOM PENH624268380010PAYWAY@ABA"
@@ -2114,10 +2114,9 @@ def ticker():
 
 
 def qr_on():
-    """KHQR images are off unless switched on: the payer's ABA app converts a
-    $1.00 QR into the riel equivalent and the seller reads that as a riel bill.
-    The hosted PayWay page shows the dollar figure with no conversion."""
-    return (kv_get("cfg:qr") or "0").strip() == "1"
+    """QR on by default; /qr off hides it. The QR carries an exact dollar
+    amount, which is the only way a payment matches without a human."""
+    return (kv_get("cfg:qr") or "1").strip() != "0"
 
 
 def pay_link_line():
