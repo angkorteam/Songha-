@@ -3547,6 +3547,87 @@ def cb_cat_buy(uid, cid, mid, cb, gid, idx):
              % (esc(g["name"]), esc(pkg["name"]), uid, money(cents)))
 
 
+# ================== PANEL 3 (strangercheat.shop) ==================
+SC_BASE = "https://strangercheat.shop"
+SC_USER = ""          # set from Telegram: /sclogin <user> <pass>
+SC_PASS = ""
+SC_HOURS = {"1d": 24, "3d": 72, "7d": 168, "15d": 360, "30d": 720}
+_SC = {"op": None, "at": 0}
+_SC_LOCK = threading.Lock()
+
+
+def sc_creds():
+    u = (os.environ.get("SC_USER") or kv_get("cfg:scuser", "") or SC_USER).strip()
+    pwd = (os.environ.get("SC_PASS") or kv_get("cfg:scpass", "") or SC_PASS).strip()
+    return u, pwd
+
+
+def sc_login(force=False):
+    """Cookie session with the CI4 CSRF handshake."""
+    import http.cookiejar
+    import urllib.parse
+    if not force and _SC["op"] and time.time() - _SC["at"] < 900:
+        return _SC["op"]
+    user, pwd = sc_creds()
+    if not (user and pwd):
+        raise RuntimeError("panel3 login not configured -- /sclogin user pass")
+    jar = http.cookiejar.CookieJar()
+    op = urllib.request.build_opener(
+        urllib.request.HTTPCookieProcessor(jar),
+        urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+    op.addheaders = [("User-Agent", "Mozilla/5.0")]
+    html = op.open(SC_BASE + "/", timeout=20).read().decode("utf-8", "replace")
+    m = re.search(r'name="csrf-token"\s+content="([^"]+)"', html)
+    if not m:
+        raise RuntimeError("panel3: no csrf token")
+    body = urllib.parse.urlencode({"csrf_test_name": m.group(1),
+                                   "username": user, "password": pwd,
+                                   "ip": ""}).encode()
+    op.open(urllib.request.Request(SC_BASE + "/", data=body, method="POST",
+                                   headers={"Content-Type": "application/x-www-form-urlencoded",
+                                            "Referer": SC_BASE + "/"}), timeout=20).read()
+    _SC["op"], _SC["at"] = op, time.time()
+    return op
+
+
+def sc_fetch(path):
+    op = sc_login()
+    return op.open(SC_BASE + path, timeout=20).read().decode("utf-8", "replace")
+
+
+def sc_balance():
+    html = sc_fetch("/dashboard")
+    m = re.search(r"Balance\s*<b>([^<]+)</b>", html)
+    return m.group(1).strip() if m else None
+
+
+def sc_generate(hours, devices=1, game="FREEFIRE"):
+    """Buy one key. Costs real money on the panel -- call it deliberately."""
+    import urllib.parse
+    op = sc_login()
+    page = op.open(SC_BASE + "/keys/generate", timeout=20).read().decode("utf-8", "replace")
+    m = re.search(r'name="csrf-token"\s+content="([^"]+)"', page) \
+        or re.search(r'name="csrf-token" content="([^"]+)"', page)
+    if not m:
+        raise RuntimeError("panel3: no csrf on generate page")
+    form = urllib.parse.urlencode({
+        "csrf_test_name": m.group(1), "game": game, "duration": str(hours),
+        "max_devices": str(devices), "loopcount": "1",
+    }).encode()
+    res = op.open(urllib.request.Request(
+        SC_BASE + "/keys/generate", data=form, method="POST",
+        headers={"Content-Type": "application/x-www-form-urlencoded",
+                 "Referer": SC_BASE + "/keys/generate"}), timeout=30).read().decode("utf-8", "replace")
+    key = None
+    for pat in (r">\s*([A-Z]{2,6}-[A-Z0-9]{4,}(?:-[A-Z0-9]{4,}){1,4})\s*<",
+                r"\b([A-Z]{2,6}-[A-Z0-9]{5,}-[A-Z0-9]{5,}(?:-[A-Z0-9]{4,})*)\b"):
+        mm = re.search(pat, res)
+        if mm:
+            key = mm.group(1)
+            break
+    return key, res
+
+
 def start_topup(uid, cents):
     last = kv_get("last_topup:%d" % uid)
     if last and time.time() - float(last) < 3:
@@ -3993,6 +4074,53 @@ def handle_update(u):
                          "🎨 <b>Premium emoji</b>\n\n%s\n\n"
                          "Set one: <code>/prem hi</code>\n"
                          "Clear all: <code>/prem off</code>" % prem_status())
+            elif low.startswith("/sclogin"):
+                if m["from"]["id"] not in admins():
+                    return
+                args = parts[1:]
+                if len(args) >= 2:
+                    kv_set("cfg:scuser", args[0])
+                    kv_set("cfg:scpass", args[1])
+                    try:
+                        sc_login(True)
+                        bal = sc_balance()
+                        note = "login ok · balance %s" % bal
+                    except Exception as e:
+                        note = "FAIL %s" % str(e)[:120]
+                    try:
+                        tg("deleteMessage", {"chat_id": m["chat"]["id"],
+                                             "message_id": m["message_id"]})
+                    except Exception:
+                        pass
+                    send(m["chat"]["id"], "🕵️ panel3: %s" % esc(note))
+                else:
+                    send(m["chat"]["id"], "usage: /sclogin <user> <pass>")
+            elif low.startswith("/scbal"):
+                if m["from"]["id"] in admins():
+                    try:
+                        send(m["chat"]["id"], "🕵️ panel3 balance: <b>%s</b>"
+                             % esc(str(sc_balance())))
+                    except Exception as e:
+                        send(m["chat"]["id"], "🕵️ %s" % esc(str(e)[:140]))
+            elif low.startswith("/scgen"):
+                if m["from"]["id"] not in admins():
+                    return
+                args = parts[1:]
+                hours = SC_HOURS.get(args[0].lower(), 0) if args else 0
+                if not hours:
+                    send(m["chat"]["id"], "usage: /scgen 1d | 3d | 7d | 15d | 30d")
+                    return
+                try:
+                    key, raw = sc_generate(hours)
+                except Exception as e:
+                    send(m["chat"]["id"], "🕵️ mint failed: %s" % esc(str(e)[:160]))
+                    return
+                if key:
+                    send(m["chat"]["id"], "🕵️ <b>%dh</b>\n<code>%s</code>"
+                         % (hours, esc(key)))
+                else:
+                    send(m["chat"]["id"], "🕵️ no key parsed. First 300 chars:\n"
+                         "<code>%s</code>" % esc(re.sub(r"<[^>]+>", " ", raw)[:300]))
             elif low.startswith("/pklogin"):
                 if m["from"]["id"] not in admins():
                     return
