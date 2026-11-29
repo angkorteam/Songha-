@@ -90,8 +90,10 @@ MODE_PREM = {"angkor": "hi", "angkor_txr": "crown"}
 
 MODES = [
     {"key": "angkor",     "label": "ANGKOR",     "note": "",
+     "emoji_slot": "mode_angkor",     "emoji_id": "",
      "cents": [200, 400, 800, 1200]},
     {"key": "angkor_txr", "label": "ANGKOR TXR", "note": "",
+     "emoji_slot": "mode_angkor_txr", "emoji_id": "",
      "cents": [200, 400, 800, 1200]},
 ]
 
@@ -407,6 +409,7 @@ PREM_SLOTS = {
     "warn": "\u26A0", "phone": "\U0001F4F1", "signal": "\U0001F4F6",
     "stop": "\u26D4", "cross": "\u274C", "new": "\U0001F195",
     "money": "\U0001F4B0", "diamond": "\U0001F48E",
+    "mode_angkor": "\U0001F3AE", "mode_angkor_txr": "\U0001F451",
 }
 
 
@@ -1531,19 +1534,15 @@ def _lang(uid):
 
 
 def kb_menu(uid=None):
-    L = _lang(uid)
-    tbl = T.get(L, T["en"])
     return {
         "keyboard": [
-            [mb(uid, "buy", "success"), mb(uid, "topup", "primary")],
+            [mb(uid, "buy", "success"),   mb(uid, "topup", "primary")],
             [mb(uid, "orders", "primary"), mb(uid, "balance", "primary")],
             [mb(uid, "contact", "danger"), mb(uid, "lang", "primary")],
-            [mb(uid, "menu", "success")],
         ],
         "resize_keyboard": True, "is_persistent": True,
         "input_field_placeholder": "👇",
     }
-
 
 def kb_topup(uid=None):
     L = _lang(uid)
@@ -1573,14 +1572,24 @@ def kb_modes(uid=None):
 
 
 def buy_text(uid):
-    return ("%s\n\n%s Wallet <b>%s</b>"
+    return ("%s\n\n"
+            "<blockquote>%s Wallet  <code>%s</code></blockquote>"
             % (tr(uid, "choose_product"), prem("wallet"), money(balance(uid))))
 
-
 def icon_of(slot):
-    """A real custom emoji id for an inline button icon, or ''."""
-    eid = (prem_file().get(slot) or "").strip()
-    return eid if eid.isdigit() else ""
+    """A real custom emoji id for an inline button icon, or ''.
+
+    The DB value wins (it is validated against the pack when captured), then
+    prem.json.
+    """
+    for src in (lambda: kv_get("prem:%s" % slot, ""), lambda: prem_file().get(slot)):
+        try:
+            eid = (src() or "").strip()
+        except Exception:
+            eid = ""
+        if eid.isdigit():
+            return eid
+    return ""
 
 
 def gicon(g):
@@ -1602,7 +1611,7 @@ def buy_kb(uid):
     for i, m in enumerate(MODES):
         b = {"text": m["label"], "callback_data": "mode:%d" % i,
              "style": "primary"}
-        eid = icon_of(MODE_PREM.get(m["key"], "hi"))
+        eid = (m.get("emoji_id") or "").strip() or icon_of(m.get("emoji_slot", "hi"))
         if eid:
             b["icon_custom_emoji_id"] = eid
         rows.append([b])
@@ -1809,18 +1818,18 @@ def deliver_buy(buy):
 
 def key_screen(uid, key, mode_label, days, wallet_cents, order_no=None, price_cents=None):
     """The delivery card. One place, so the preview matches the real thing."""
-    plan_line = "%s <b>%s</b> · %d days" % (prem("buy"), mode_label, days)
+    plan = "%s <b>%s</b> · %d days" % (prem("buy"), esc(mode_label), days)
     if price_cents:
-        plan_line += " — %s" % money(price_cents)
-    lines = ["%s <b>Key ready</b>" % prem("check"), "", plan_line,
-             "%s <code>%s</code>" % (prem("key"), esc(key)), "",
-             "%s %s" % (prem("wallet"), money(wallet_cents))]
+        plan += " · <code>%s</code>" % money(price_cents)
+    lines = ["%s <b>Key ready</b>" % prem("check"), "",
+             plan, "",
+             "<blockquote>%s <code>%s</code></blockquote>" % (prem("key"), esc(key)),
+             ""]
     if order_no:
-        lines.append("🧾 #%s" % esc(order_no))
-    lines += ["", "⏳ The timer starts when you activate it.",
-              tr(uid, "copy_hint")]
+        lines.append("Ref <code>%s</code>" % esc(order_no))
+    lines.append("%s Balance <code>%s</code>" % (prem("wallet"), money(wallet_cents)))
+    lines += ["", "⏳ The timer starts when you activate it.", tr(uid, "copy_hint")]
     return "\n".join(lines)
-
 
 def stock_add(days, mode, key):
     con = db()
@@ -2165,13 +2174,18 @@ def mode_kb():
 
 def plans_kb(mode_idx):
     rows = []
-    for i, p in enumerate(PLANS):
-        rows.append([{"text": "%s — %s" % (p["label"], money(p["cents"])),
-                      "callback_data": "pl:%d:%d" % (mode_idx, i),
-                      "style": "primary"}])
-    rows.append([{"text": "⬅  Back", "callback_data": "buy", "style": "danger"}])
+    row = []
+    for i, p in enumerate(plans_for(mode_idx)):
+        row.append({"text": "%s · %s" % (p["label"], money(p["cents"])),
+                    "callback_data": "pl:%d:%d" % (mode_idx, i),
+                    "style": "primary"})
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([{"text": "Back", "callback_data": "buy", "style": "danger"}])
     return rows
-
 
 def topup_kb():
     rows = []
@@ -2187,17 +2201,16 @@ def home_text(uid):
     row = con.execute("SELECT first_name, username FROM users WHERE uid=?", (uid,)).fetchone()
     sold = con.execute("SELECT COUNT(*) c FROM keys").fetchone()["c"]
     con.close()
-    name = ""
-    if row:
-        name = row["first_name"] or row["username"] or ""
-    head = prem("hi")
-    if name:
-        head += " <b>%s</b>" % esc(name)
-    return ("%s\n\n%s <b>%s</b>\n\n"
-            "%s Online · %d keys delivered\n"
-            "%s" % (head, prem("wallet"), money(balance(uid)), prem("online"),
-                    sold, tr(uid, "tagline")))
+    name = (row["first_name"] or row["username"] or "") if row else ""
 
+    head = prem("hi")
+    head += (" <b>%s</b>" % esc(name)) if name else " <b>%s</b>" % BOT_NAME
+    return ("%s\n\n"
+            "<blockquote>%s Balance  <code>%s</code>\n"
+            "%s Online  ·  <b>%d</b> keys delivered</blockquote>\n\n"
+            "<i>%s</i>"
+            % (head, prem("wallet"), money(balance(uid)),
+               prem("online"), sold, tr(uid, "tagline")))
 
 def cb_home(uid, chat_id, mid, cb):
     answer(cb)
@@ -2216,11 +2229,10 @@ def cb_mode(uid, chat_id, mid, mi, cb):
         return
     m = MODES[mi]
     answer(cb)
-    head = "%s <b>%s</b>" % (prem("buy"), m["label"])
-    if m["note"]:
-        head += " · " + m["note"]
-    head += ("\n%s Wallet <b>%s</b>\n\nChoose duration."
-             % (prem("wallet"), money(balance(uid))))
+    head = "%s <b>%s</b>%s\n\n<blockquote>%s Wallet  <code>%s</code></blockquote>" % (
+        prem("buy"), esc(m["label"]),
+        ("  ·  " + esc(m["note"])) if m["note"] else "",
+        prem("wallet"), money(balance(uid)))
     img = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                        "mode_%s.png" % m["key"])
     kb = plans_kb(mi)
@@ -2228,7 +2240,6 @@ def cb_mode(uid, chat_id, mid, mi, cb):
         replace(uid, head, kb, media=img)
     else:
         show(uid, mid, head, kb)
-
 
 def cb_plan(uid, chat_id, mid, mi, idx, cb):
     if not (0 <= mi < len(MODES)) or not (0 <= idx < len(PLANS)):
@@ -2369,31 +2380,23 @@ def pay_label(amount, cur):
 
 
 def qr_caption(uid, cents, amount, cur, code):
-    """Pay this, get exactly that."""
-    extra = ""
+    """Pay this, get exactly that. Kept well under the 1024-char caption cap."""
     pay = pay_label(amount, cur)
-    if (cur or "").upper() == "USD":
-        try:
-            diff = round(float(amount) - cents / 100.0, 2)
-            if diff > 0:
-                extra = ("\n<i>(+%s is a matching code, not credit)</i>"
-                         % money(int(round(diff * 100))))
-        except Exception:
-            pass
-        line = "Pay        <b>%s</b>%s\n" % (pay, extra)
-    else:
-        line = ("Pay        <b>%s</b>  riel\n"
-                "<i>Send riel only. The QR charges %s, never %s USD.</i>\n"
-                % (pay, pay, amount))
-    return ("%s <b>Top up %s</b>\n\n"
-            "%s"
-            "Credit     <b>%s</b>\n"
-            "Ref        <code>%s</code>\n\n"
-            "%s\n%s%s"
-            % (prem("topup"), money(cents), line, money(cents), code,
-               tr(uid, "valid", TOPUP_TTL // 60), tr(uid, "auto"),
-               pay_link_line()))
+    extra = ""
+    try:
+        diff = round(float(amount) - cents / 100.0, 2)
+        if diff > 0:
+            extra = "  <i>(+%s matching code)</i>" % money(int(round(diff * 100)))
+    except Exception:
+        pass
 
+    return ("%s <b>Top up %s</b>\n\n"
+            "<blockquote>• Pay     <code>%s</code>%s\n"
+            "• Credit  <code>%s</code>\n"
+            "• Ref     <code>%s</code></blockquote>\n\n"
+            "%s\n%s"
+            % (prem("topup"), money(cents), pay, extra, money(cents), code,
+               tr(uid, "valid", TOPUP_TTL // 60), tr(uid, "auto")))
 
 def binance_keys():
     k = kv_get("cfg:binance_key") or ""
@@ -3463,10 +3466,13 @@ def cb_bal(uid, chat_id, mid, cb):
     con.close()
     answer(cb)
     show(uid, mid,
-         "<b>Wallet</b>\n\n💳 Balance <b>%s</b>\nSpent %s" % (money(r["balance"]), money(spent)),
-         [[{"text": "🔝 Top Up", "callback_data": "topup"}],
-          [{"text": "🏠 Menu", "callback_data": "home"}]])
-
+         "%s <b>Wallet</b>\n\n"
+         "<blockquote>%s Balance  <code>%s</code>\n"
+         "%s Spent    <code>%s</code></blockquote>"
+         % (prem("wallet"), prem("wallet"), money(r["balance"]),
+            prem("money"), money(spent)),
+         [[{"text": "Top Up", "callback_data": "topup", "style": "success"}],
+          [{"text": "Menu", "callback_data": "home", "style": "danger"}]])
 
 def cb_orders(uid, chat_id, mid, cb):
     con = db()
