@@ -1089,6 +1089,32 @@ class Hook(BaseHTTPRequestHandler):
         self.wfile.write(b)
 
     def do_GET(self):
+        if self.path == "/status":
+            try:
+                con = db()
+                users = con.execute("SELECT COUNT(*) c FROM users").fetchone()["c"]
+                keys = con.execute("SELECT COUNT(*) c FROM keys").fetchone()["c"]
+                con.close()
+            except Exception:
+                users = keys = -1
+            info = {
+                "bot": True,
+                "admins": len(admins()),
+                "panel_token": bool((os.environ.get("PANEL_TOKEN") or "").strip()),
+                "webhook_secret": len(WEBHOOK_SECRET),
+                "binance_id": binance_id() or "",
+                "usdt": bool(usdt_addr()),
+                "users": users,
+                "keys": keys,
+            }
+            body = json.dumps(info).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
         if self.path in ("/", "/healthz", "/ping"):
             body = b"Bot is alive!" if self.path == "/ping" else b"ok"
             self.send_response(200)
