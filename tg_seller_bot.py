@@ -2945,8 +2945,10 @@ def pk_token(force=False):
                     return t["token"]
             except Exception:
                 pass
-    user = (kv_get("cfg:pkuser", "") or PK_USER).strip()
-    pwd = (kv_get("cfg:pkpass", "") or PK_PASS).strip()
+    user = (os.environ.get("PK_USER") or kv_get("cfg:pkuser", "")
+            or PK_USER).strip()
+    pwd = (os.environ.get("PK_PASS") or kv_get("cfg:pkpass", "")
+           or PK_PASS).strip()
     if not (user and pwd):
         raise RuntimeError("panel2 login not configured -- send /pklogin user pass")
     st, res = pk_call("POST", "/api/v1/auth/login",
