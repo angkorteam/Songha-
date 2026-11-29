@@ -431,7 +431,7 @@ def prem_file():
 # Telegram answers 400 DOCUMENT_INVALID for custom_emoji entities sent by a
 # bot, so every <tg-emoji> tag is refused. Flip to True only if a future Bot API
 # release allows it.
-PREM_ON = False
+PREM_ON = True
 PREM_LIMIT = 3
 _prem_state = {"n": 0, "t": 0.0}
 
@@ -442,13 +442,9 @@ def prem(slot):
     Inline keyboard labels cannot carry custom emoji -- only message text can.
     """
     ch = PREM_SLOTS.get(slot, "\u2728")
-    eid = ""
-    try:
-        eid = (kv_get("prem:%s" % slot, "") or "").strip()
-    except Exception:
-        eid = ""
-    if not eid:
-        eid = (prem_file().get(slot) or "").strip()
+    # prem.json only: an id the admin pasted by hand was rejected by Telegram
+    # with 400 DOCUMENT_INVALID and silently killed the whole message.
+    eid = (prem_file().get(slot) or "").strip()
     if not PREM_ON or not eid.isdigit():
         return ch
     now = time.time()
@@ -1087,10 +1083,6 @@ def expire_topups():
 
 
 def credit_balance(uid, cents, note, qr_mid=None, code=None):
-    try:
-        send_anim(uid)
-    except Exception:
-        pass
     """Add the money, clear the QR screen, show the new balance."""
     con = db()
     con.execute("UPDATE users SET balance=balance+?, last_seen=? WHERE uid=?",
@@ -3479,7 +3471,6 @@ def h_start(msg):
     user(con, uid, msg["from"].get("username"), msg["from"].get("first_name"))
     con.close()
     set_state(uid, "menu")
-    send_anim(uid)
     show_banner_reply(uid, home_text(uid), kb_menu(uid))
     set_commands()
 
@@ -3652,6 +3643,14 @@ def handle_update(u):
                          got_id))
                 if got_id:
                         slot = want.split("|")[0]
+                        valid = set(v for v in prem_file().values() if v)
+                        if got_id not in valid:
+                            kv_set("prem:wait", "")
+                            send(m["chat"]["id"],
+                                 "❌ that emoji is not from the ANGKORSTORE pack.\n"
+                                 "Telegram rejects it with 400. Use an emoji from "
+                                 "the pack itself.")
+                            return
                         kv_set("prem:%s" % slot, got_id)
                         kv_set("prem:wait", "")
                         try:
