@@ -1572,9 +1572,8 @@ def kb_modes(uid=None):
 
 
 def buy_text(uid):
-    return ("%s %s\n\n%s Wallet <b>%s</b>"
-            % (prem("buy"), tr(uid, "choose_product"),
-               prem("wallet"), money(balance(uid))))
+    return ("%s\n\n%s Wallet <b>%s</b>"
+            % (tr(uid, "choose_product"), prem("wallet"), money(balance(uid))))
 
 
 def gicon(g):
