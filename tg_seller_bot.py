@@ -93,6 +93,7 @@ MODE_PREM = {"angkor": "hi", "angkor_txr": "crown"}
 MODES = [
     {"key": "angkor",     "label": "ANGKOR",     "note": "",
      "emoji_slot": "mode_angkor",     "emoji_id": "",
+     "supplier": "sc",
      "cents": [200, 400, 800, 1200]},
     {"key": "angkor_txr", "label": "ANGKOR TXR", "note": "",
      "emoji_slot": "mode_angkor_txr", "emoji_id": "",
@@ -2012,6 +2013,15 @@ def take_stock(days, mode):
     return r
 
 
+SC_DAYS = {1: 24, 3: 72, 7: 168, 15: 360, 30: 720}
+
+
+def sc_seed_prefix():
+    """Default the custom key prefix to ANGKOR unless the admin changed it."""
+    if kv_get("cfg:sccustom") is None:
+        kv_set("cfg:sccustom", "ANGKOR")
+
+
 def claim_stock(days, mode, uid):
     """Take a key and mark it used in one IMMEDIATE transaction.
 
@@ -2111,6 +2121,38 @@ def do_purchase(uid, mi, pi, charge=True, verified=False):
                  % (money(p["cents"]), uid))
         return True, key_screen(uid, key, mode["label"], p["days"], balance(uid),
                                 "K%04d" % (int(time.time()) % 10000), p["cents"]), key
+
+    if mode.get("supplier") == "sc":
+        hours = SC_DAYS.get(int(p["days"]))
+        if hours:
+            try:
+                sc_seed_prefix()
+                key3, _row3 = sc_generate(hours, 1, "FREEFIRE")
+            except Exception as e:
+                print("[sc] mint %s" % e)
+                key3 = None
+            if key3:
+                con = db()
+                con.execute("INSERT INTO keys(uid,days,key,cents,at,mode) "
+                            "VALUES(?,?,?,?,?,?)",
+                            (uid, p["days"], key3, p["cents"],
+                             int(time.time()), mode["label"]))
+                con.commit()
+                con.close()
+                for a in admins():
+                    send(a, "🕵️ panel3 mint: %s · <code>%d</code>"
+                         % (esc(key3), uid))
+                return True, key_screen(uid, key3, mode["label"], p["days"],
+                                        balance(uid),
+                                        "K%04d" % (int(time.time()) % 10000),
+                                        p["cents"]), key3
+            if charge:
+                con = db()
+                con.execute("UPDATE users SET balance=balance+? WHERE uid=?",
+                            (p["cents"], uid))
+                con.commit()
+                con.close()
+            return False, "Mint failed, balance refunded.\npanel3 unreachable", None
 
     st, body = panel_mint(p["days"], "tg:%d:%s" % (uid, mode["key"]),
                           "tg-%d-%d" % (uid, int(time.time() * 1000)))
