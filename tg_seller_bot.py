@@ -64,7 +64,7 @@ except OSError:
     pass
 BOT_NAME = "ANGKOR ETERNAL"
 SUPPORT = "@AngkorExternal"
-PAY_LINK = "https://link.payway.com.kh/ABAPAYMO591350G"   # hosted page
+PAY_LINK = ""                        # no link line under the QR
 PAY_QR_FILE = ""                                          # optional static KHQR png
 STATIC_KHQR = ("00020101021130510016abaakhppxxx@abaa01151260212013635580208ABA Bank52047832"
                "53031165802KH5925X4 GAMING FF by S.CHEI kh6010PHNOM PENH624268380010PAYWAY@ABA"
