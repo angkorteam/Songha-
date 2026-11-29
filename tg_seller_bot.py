@@ -3804,6 +3804,11 @@ def handle_update(u):
                 if m["from"]["id"] not in admins():
                     return
                 out = {}
+                for m in MODES:
+                    slot = m.get("emoji_slot") or ("mode_%s" % m["key"])
+                    eid = (kv_get("prem:%s" % slot, "") or "").strip()
+                    if eid:
+                        out[slot] = {"name": m["label"], "id": eid}
                 for g in (pk_games() or []):
                     eid = (kv_get("prem:game_%d" % g["id"], "") or "").strip()
                     if eid:
