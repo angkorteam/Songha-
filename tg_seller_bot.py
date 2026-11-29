@@ -3642,6 +3642,18 @@ def handle_update(u):
                 h_help(m)
             elif low.startswith("/catalog"):
                 replace_inline(m["from"]["id"], cat_text(), cat_kb())
+            elif low.startswith("/premexport"):
+                if m["from"]["id"] not in admins():
+                    return
+                data = {}
+                for slot in PREM_SLOTS:
+                    eid = (kv_get("prem:%s" % slot, "") or "").strip()
+                    if eid:
+                        data[slot] = eid
+                send(m["chat"]["id"],
+                     "📦 <b>prem.json</b>\n\n<code>%s</code>\n\n"
+                     "Send this to the bench and it becomes permanent."
+                     % esc(json.dumps(data, ensure_ascii=False)))
             elif low.startswith("/prem"):
                 if m["from"]["id"] not in admins():
                     return
