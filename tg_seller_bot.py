@@ -3136,6 +3136,40 @@ def handle_update(u):
                 h_help(m)
             elif low.startswith("/mykeys"):
                 h_mykeys(m)
+            elif low.startswith("/pwtest"):
+                if m["from"]["id"] not in admins():
+                    return
+                out = ["<b>PayWay self-test</b>", ""]
+                try:
+                    import qrcode  # noqa: F401
+                    out.append("qrcode: ok")
+                except Exception as e:
+                    out.append("qrcode: FAIL %s" % esc(str(e)[:80]))
+                try:
+                    import PIL  # noqa: F401
+                    out.append("pillow: ok")
+                except Exception as e:
+                    out.append("pillow: FAIL %s" % esc(str(e)[:80]))
+                try:
+                    pw = payway_create("1.00", "TEST01")
+                    out.append("payway: ok")
+                    out.append("client_id: <code>%s</code>" % esc(str(pw.get("client_id"))))
+                    out.append("qr head: <code>%s</code>"
+                               % esc(str(pw.get("qr"))[:40]))
+                except Exception as e:
+                    out.append("payway: FAIL %s: %s"
+                               % (type(e).__name__, esc(str(e)[:160])))
+                try:
+                    png = make_qr("TEST02", "1.00", "USD")
+                    out.append("local qr: %s" % ("ok" if png else "None"))
+                    if png:
+                        try:
+                            os.remove(png)
+                        except Exception:
+                            pass
+                except Exception as e:
+                    out.append("local qr: FAIL %s" % esc(str(e)[:120]))
+                send(m["chat"]["id"], "\n".join(out))
             elif low.startswith("/hookurl"):
                 if m["from"]["id"] not in admins():
                     return
