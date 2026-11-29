@@ -668,7 +668,11 @@ def panel_token():
 
 
 def panel(path, method="GET", body=None, extra=None):
-    h = {"Authorization": "Bearer " + panel_token(), "Accept": "application/json"}
+    tok = panel_token()
+    if not tok:
+        return 0, {"success": False,
+                   "error": "no panel token -- send it in Telegram (one line, starts txr_)"}
+    h = {"Authorization": "Bearer " + tok, "Accept": "application/json"}
     if extra:
         h.update(extra)
     data = None
@@ -3921,6 +3925,14 @@ def run():
     ensure_secret()
     if not admins():
         print("[!] no admin configured -- /admin will not answer")
+    if admins() and not panel_token():
+        for a in admins():
+            try:
+                send(a, "⚠️ fresh DB: panel token is missing.\n"
+                        "Send the token as one line (starts with <code>txr_</code>) "
+                        "and the bot will store it.")
+            except Exception:
+                pass
     start_webhook()
     threading.Thread(target=ticker, daemon=True).start()
     threading.Thread(target=backup_loop, daemon=True).start()
