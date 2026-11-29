@@ -1140,7 +1140,7 @@ class Hook(BaseHTTPRequestHandler):
             info = {
                 "bot": True,
                 "admins": len(admins()),
-                "panel_token": bool((os.environ.get("PANEL_TOKEN") or "").strip()),
+                "panel_token": bool(panel_token()),
                 "webhook_secret": len(WEBHOOK_SECRET),
                 "binance_id": binance_id() or "",
                 "usdt": bool(usdt_addr()),
@@ -3179,11 +3179,19 @@ def admin_panel_kb():
 
 
 def admin_panel_text():
-    me = panel_me()
     state = "🔴 ON" if maint_on() else "🟢 OFF"
-    return ("🛠 <b>Admin</b>\n\n"
-            "credits <b>%s</b> · maintenance %s\n\nPick a section."
-            % (esc(str(me.get("tokens", "?"))), state))
+    if not panel_token():
+        line = "credits <b>?</b> — token missing, send <code>/panel txr_...</code>"
+        return ("🛠 <b>Admin</b>\n\n%s\nmaintenance %s\n\nPick a section."
+                % (line, state))
+    me = panel_me()
+    if me.get("success"):
+        line = "credits <b>%s</b>" % esc(str(me.get("tokens")))
+    else:
+        line = ("credits <b>?</b> — panel said: <code>%s</code>"
+                % esc(str(me.get("error") or "no answer")[:60]))
+    return ("🛠 <b>Admin</b>\n\n%s · maintenance %s\n\nPick a section."
+            % (line, state))
 
 
 def cb_admin(uid, cid, mid, cb):
