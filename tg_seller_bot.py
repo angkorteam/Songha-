@@ -1133,6 +1133,43 @@ def credit_balance(uid, cents, note, qr_mid=None, code=None):
              % (money(cents), uid, html.escape(str(note)[:60])))
 
 
+ALERT_COOLDOWN = 60
+_ALERT_LAST = {}
+
+
+def send_security_alert(reason, ip_addr="?", extra_info=""):
+    """One alert per IP per minute, sent off-thread so the server never waits."""
+    ip = (ip_addr or "?").strip()[:60]
+    now = time.time()
+    if now - _ALERT_LAST.get(ip, 0) < ALERT_COOLDOWN:
+        return False
+    _ALERT_LAST[ip] = now
+    for k in [k for k, v in _ALERT_LAST.items() if now - v > 600]:
+        _ALERT_LAST.pop(k, None)
+
+    when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now))
+    body = ("🚨 <b>Security alert</b>\n\n"
+            "<blockquote>• <b>%s</b>\n"
+            "• IP  <code>%s</code>\n"
+            "• Time <code>%s</code>\n"
+            "• Data <code>%s</code></blockquote>"
+            % (esc(str(reason)[:120]), esc(ip), when,
+               esc(str(extra_info)[:200] or "-")))
+
+    def _send():
+        for a in admins():
+            try:
+                tg("sendMessage", {"chat_id": a, "text": body,
+                                   "parse_mode": "HTML",
+                                   "disable_web_page_preview": True})
+            except Exception as e:
+                print("[alert] %s" % e)
+
+    threading.Thread(target=_send, daemon=True).start()
+    print("[alert] %s from %s" % (reason, ip))
+    return True
+
+
 def handle_payment(payload, ref=None):
     raw = payload if isinstance(payload, str) else json.dumps(payload)
     amount = currency = None
@@ -1275,6 +1312,10 @@ class Hook(BaseHTTPRequestHandler):
         self.wfile.write(b)
 
     def do_GET(self):
+        if self.path.split("?")[0] in ("/hook", "/webhook", "/pay"):
+            self._alert("GET on a POST-only webhook", self.path[:200])
+            self._r({"ok": False, "error": "use POST"})
+            return
         if self.path == "/status":
             try:
                 con = db()
@@ -1320,9 +1361,28 @@ class Hook(BaseHTTPRequestHandler):
         import hmac as _hmac
         given = (q.get("key") or [""])[0]
         if not WEBHOOK_SECRET or not _hmac.compare_digest(given, WEBHOOK_SECRET):
+            self._alert("bad or missing webhook secret",
+                        "path=%s key=%s" % (self.path[:120], given[:40]))
             self._r({"ok": False, "error": "bad_key"})
             return
         self._r({"ok": True, "waiting": waiting(), "uptime": int(time.time() - START_TS)})
+
+    def _client_ip(self):
+        xff = (self.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+        return xff or (self.client_address[0] if self.client_address else "?")
+
+    def _alert(self, reason, extra=""):
+        try:
+            send_security_alert(reason, self._client_ip(), extra)
+        except Exception as e:
+            print("[alert] %s" % e)
+
+    def do_PUT(self):
+        self._alert("unexpected HTTP method", "%s %s" % (self.command, self.path[:160]))
+        self._r({"ok": False, "error": "method"})
+
+    do_DELETE = do_PUT
+    do_PATCH = do_PUT
 
     def do_POST(self):
         q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
@@ -1339,10 +1399,15 @@ class Hook(BaseHTTPRequestHandler):
             return
         raw = self.rfile.read(n).decode("utf-8", "replace") if n else ""
         payload = raw
-        try:
-            payload = json.loads(raw)
-        except Exception:
-            pass
+        if raw and raw.lstrip()[:1] in ("{", "["):
+            try:
+                payload = json.loads(raw)
+            except Exception:
+                self._alert("malformed JSON on the webhook", raw[:200])
+                self._r({"ok": False, "error": "bad_json"})
+                return
+        elif raw:
+            payload = raw
         try:
             res = handle_payment(payload, (q.get("ref") or [None])[0])
         except Exception as e:
@@ -4295,6 +4360,15 @@ def handle_update(u):
             if not rate_ok(uid, "cb"):
                 answer(cb, "slow down")
                 return
+            if d.startswith("adm:") or d.startswith("em:") or \
+                    d.startswith("gem:") or d.startswith("gem_m:") or \
+                    d.startswith("gem_page:"):
+                if uid not in admins():
+                    send_security_alert("non-admin used a private callback",
+                                        str(uid), d[:120])
+                    answer(cb, "no")
+                    return
+
             if d.startswith("gem_page:"):
                 if uid in admins():
                     cb_admin_gemoji(uid, cid, mid, cb, int(d.split(":")[1]))
