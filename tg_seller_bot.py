@@ -1913,6 +1913,23 @@ def handle_reply(uid, text):
             if money(c) in t:
                 start_topup(uid, c)
                 return True
+        raw = t.replace("$", "").replace(",", "").strip()
+        try:
+            val = float(raw)
+        except ValueError:
+            val = None
+        if val is not None:
+            cents = int(round(val * 100))
+            if 50 <= cents <= 100000:
+                start_topup(uid, cents)
+                return True
+            replace(uid, "\U0001F4B0 Amount must be between <b>$0.50</b> and "
+                         "<b>$1000</b>.\n\nType the amount, or pick a button.",
+                    kb_topup(uid))
+            return True
+        replace(uid, "\U0001F4B0 Type an amount, for example <code>13</code>, "
+                     "or pick one below.", kb_topup(uid))
+        return True
 
     # unknown press — show the menu again, no clutter
     set_state(uid, "menu")
@@ -2159,7 +2176,7 @@ def cb_plan(uid, chat_id, mid, mi, idx, cb):
 
 def cb_topup(uid, chat_id, mid, cb):
     answer(cb)
-    show(uid, mid, "<b>Top up</b>\n\nChoose an amount.", topup_kb())
+    show(uid, mid, "<b>Top up</b>\n\nPick an amount or type any number (e.g. 13).", topup_kb())
 
 
 def tick_once():
