@@ -1087,6 +1087,10 @@ def expire_topups():
 
 
 def credit_balance(uid, cents, note, qr_mid=None, code=None):
+    try:
+        send_anim(uid)
+    except Exception:
+        pass
     """Add the money, clear the QR screen, show the new balance."""
     con = db()
     con.execute("UPDATE users SET balance=balance+?, last_seen=? WHERE uid=?",
@@ -2113,6 +2117,20 @@ def open_screen(uid, mid, text, kb):
         except Exception:
             pass
     return r
+
+
+ANIM_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "anim_key.mp4")
+
+
+def send_anim(uid):
+    """Telegram refuses custom emoji from bots; a short looping clip is the
+    only animation it actually renders."""
+    if not os.path.exists(ANIM_FILE):
+        return
+    try:
+        tg_anim(uid, ANIM_FILE, "")
+    except Exception as e:
+        print("[anim] %s" % e)
 
 
 def set_commands():
@@ -3461,6 +3479,7 @@ def h_start(msg):
     user(con, uid, msg["from"].get("username"), msg["from"].get("first_name"))
     con.close()
     set_state(uid, "menu")
+    send_anim(uid)
     show_banner_reply(uid, home_text(uid), kb_menu(uid))
     set_commands()
 
