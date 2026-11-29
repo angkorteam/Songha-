@@ -86,6 +86,7 @@ PLANS = [
 
 # first screen of Buy Now — the products you sell
 MODE_ICONS = {"angkor": "🎮", "angkor_txr": "👑"}
+MODE_PREM = {"angkor": "hi", "angkor_txr": "crown"}
 
 MODES = [
     {"key": "angkor",     "label": "ANGKOR",     "note": "",
@@ -1576,6 +1577,12 @@ def buy_text(uid):
             % (tr(uid, "choose_product"), prem("wallet"), money(balance(uid))))
 
 
+def icon_of(slot):
+    """A real custom emoji id for an inline button icon, or ''."""
+    eid = (prem_file().get(slot) or "").strip()
+    return eid if eid.isdigit() else ""
+
+
 def gicon(g):
     plat = (g.get("platform") or "").upper()
     if "IOS" in plat and "ANDROID" in plat:
@@ -1590,26 +1597,42 @@ def gicon(g):
 
 
 def buy_kb(uid):
+    """One product per row, custom emoji icon on the name, red Back last."""
     rows = []
     for i, m in enumerate(MODES):
-        rows.append([{"text": "%s %s" % (MODE_ICONS.get(m["key"], "🎮"),
-                                         m["label"]),
-                      "callback_data": "mode:%d" % i, "style": "success"}])
+        b = {"text": m["label"], "callback_data": "mode:%d" % i,
+             "style": "primary"}
+        eid = icon_of(MODE_PREM.get(m["key"], "hi"))
+        if eid:
+            b["icon_custom_emoji_id"] = eid
+        rows.append([b])
+
     games = []
     if pk_ready():
         try:
             games = pk_games()
         except Exception:
             games = []
+
     for g in games:
         if not (g.get("packages") or []):
             continue
-        rows.append([{"text": "%s %s" % (gicon(g), g["name"][:29]),
-                      "callback_data": "cat:g:%d" % g["id"], "style": "primary"}])
-    if not rows or not pk_ready():
-        rows.append([{"text": "🌐 Catalog not set", "callback_data": "cat:home",
+        plat = (g.get("platform") or "").upper()
+        slot = ("phone" if ("IOS" in plat and "ANDROID" in plat)
+                else "star" if ("IOS" in plat or "IPA" in plat)
+                else "fire" if ("ANDROID" in plat or "APK" in plat)
+                else "globe")
+        b = {"text": g["name"][:32], "callback_data": "cat:g:%d" % g["id"],
+             "style": "primary"}
+        eid = icon_of(slot)
+        if eid:
+            b["icon_custom_emoji_id"] = eid
+        rows.append([b])
+
+    if not pk_ready():
+        rows.append([{"text": "Catalog not set", "callback_data": "cat:home",
                       "style": "danger"}])
-    rows.append([{"text": "🏠 Menu", "callback_data": "home", "style": "danger"}])
+    rows.append([{"text": "Back", "callback_data": "home", "style": "danger"}])
     return rows
 
 
