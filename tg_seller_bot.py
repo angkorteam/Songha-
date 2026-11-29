@@ -4212,6 +4212,15 @@ def handle_update(u):
                     cb_admin_gemoji(uid, cid, mid, cb, int(d.split(":")[1]))
                 else:
                     answer(cb, "no")
+            elif d.startswith("gem_m:"):
+                if uid not in admins():
+                    answer(cb, "no")
+                else:
+                    key = d.split(":", 1)[1]
+                    kv_set("prem:wait", "mode_%s" % key)
+                    answer(cb, "send the emoji")
+                    send(cid, "Send the ANGKORSTORE emoji for mode "
+                              "<b>%s</b>." % esc(key.upper()))
             elif d.startswith("gem:"):
                 if uid not in admins():
                     answer(cb, "no")
@@ -4501,6 +4510,13 @@ def cb_admin_gemoji(uid, cid, mid, cb, page=0):
     PER = 8
     page = max(0, min(page, max(0, (len(games) - 1) // PER)))
     rows = []
+    if page == 0:
+        for m in MODES:
+            slot = m.get("emoji_slot") or ("mode_%s" % m["key"])
+            eid = icon_of(slot) or (m.get("emoji_id") or "")
+            rows.append([{"text": "%s %s" % ("✅" if eid else "·", m["label"]),
+                          "callback_data": "gem_m:%s" % m["key"],
+                          "style": "success" if eid else "primary"}])
     for g in games[page * PER:(page + 1) * PER]:
         eid = icon_of("game_%d" % g["id"])
         rows.append([{"text": "%s %s" % ("✅" if eid else "·", g["name"][:26]),
