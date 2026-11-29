@@ -1429,6 +1429,32 @@ def backup_loop():
             print("[backup] %s" % e)
 
 
+KEEPALIVE_SECS = 240          # Render sleeps at 15 min idle; 4 min is safe
+
+
+def public_base():
+    return (os.environ.get("RENDER_EXTERNAL_URL")
+            or os.environ.get("PUBLIC_URL")
+            or "https://angkor.onrender.com").rstrip("/")
+
+
+def keep_alive_loop():
+    """Ping our own /ping so the free instance never idles out."""
+    import urllib.request
+    import ssl
+    url = public_base() + "/ping"
+    ctx = ssl.create_default_context()
+    while True:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "angkor-keepalive/1.0"})
+            with urllib.request.urlopen(req, timeout=10, context=ctx) as r:
+                r.read(64)
+            print("[keep] %s ok" % url)
+        except Exception as e:
+            print("[keep] %s -> %s" % (url, e))
+        time.sleep(KEEPALIVE_SECS)
+
+
 def start_webhook():
     srv = ThreadingHTTPServer(("0.0.0.0", WEBHOOK_PORT), Hook)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -4672,10 +4698,12 @@ def run():
             except Exception:
                 pass
     start_webhook()
+    threading.Thread(target=keep_alive_loop, daemon=True).start()
     threading.Thread(target=ticker, daemon=True).start()
     threading.Thread(target=backup_loop, daemon=True).start()
     print("[*] qr ticker running")
     offset = int(kv_get("offset", "0") or 0)
+    fails = 0
     while True:
         try:
             r = tg("getUpdates", {"offset": offset, "timeout": 25,
@@ -4683,8 +4711,11 @@ def run():
                                                       "channel_post", "edited_message"]},
                    timeout=40)
             if not r.get("ok"):
-                time.sleep(3)
+                fails += 1
+                print("[poll] api said %s (fail %d)" % (r.get("description"), fails))
+                time.sleep(min(2 * fails, 30))
                 continue
+            fails = 0
             for u in r.get("result", []):
                 offset = u["update_id"] + 1
                 kv_set("offset", str(offset))
@@ -4692,8 +4723,9 @@ def run():
         except KeyboardInterrupt:
             return
         except Exception as e:
-            print("[loop] %s" % e)
-            time.sleep(3)
+            fails += 1
+            print("[loop] %s (fail %d)" % (e, fails))
+            time.sleep(min(2 * fails, 30))
 
 
 def selftest():
