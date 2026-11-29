@@ -3201,6 +3201,31 @@ def handle_update(u):
                 h_help(m)
             elif low.startswith("/mykeys"):
                 h_mykeys(m)
+            elif low.startswith("/testsell"):
+                if m["from"]["id"] not in admins():
+                    return
+                args = parts[1:]
+                mode_key = "angkor_txr"
+                days = 7
+                if args:
+                    want = " ".join(args).upper()
+                    if "ANGKOR" in want and "TXR" not in want:
+                        mode_key = "angkor"
+                if len(args) >= 2 and args[-1].isdigit():
+                    days = int(args[-1])
+                mi = 0 if MODES[0]["key"] == mode_key else 1
+                pl = [i for i, p_ in enumerate(plans_for(mi)) if p_["days"] == days]
+                if not pl:
+                    send(m["chat"]["id"], "usage: /testsell ANGKOR 7")
+                    return
+                ok, msg, key = do_purchase(m["from"]["id"], mi, pl[0],
+                                           charge=False, verified=True)
+                if ok:
+                    send(m["chat"]["id"],
+                         "✅ delivery path works\n\n<code>%s</code>\n"
+                         "%s · %dd" % (esc(key), MODES[mi]["label"], days))
+                else:
+                    send(m["chat"]["id"], "❌ %s" % esc(str(msg)[:160]))
             elif low.startswith("/pwtest"):
                 if m["from"]["id"] not in admins():
                     return
