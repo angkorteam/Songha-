@@ -69,7 +69,7 @@ PAY_QR_FILE = ""                                          # optional static KHQR
 STATIC_KHQR = ("00020101021130510016abaakhppxxx@abaa01151260212013635580208ABA Bank52047832"
                "53031165802KH5925X4 GAMING FF by S.CHEI kh6010PHNOM PENH624268380010PAYWAY@ABA"
                "0107160744202090321340306304E630")
-QR_CURRENCY = "USD"         # what that QR accepts: KHR or USD
+QR_CURRENCY = "USD"         # USD only -- KHR QRs are not generated
 MERCHANT = "X4 GAMING FF by S.CHEI kh"
 BANNER_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "banner.png")
 KHR_RATE = 4100
@@ -946,10 +946,9 @@ def topup_payable(cents, code, bump=0):
     n = int(code[1:])
     tail = ((n % 9) + 1 + bump)
     tail = ((tail - 1) % 99) + 1
-    if QR_CURRENCY.upper() == "USD":
-        return "%.2f" % (cents / 100.0 + tail / 100.0), "USD"
-    base = int(round(cents / 100.0 * KHR_RATE))
-    return str(base + tail), "KHR"
+    # USD only. A KHR amount makes the ABA app quote riel on scan, and the
+    # riel figure then never matches the top-up row.
+    return "%.2f" % (cents / 100.0 + tail / 100.0), "USD"
 
 
 def free_amount(cents, code):
@@ -1535,10 +1534,7 @@ def start_buy_qr(uid, mi, pi):
     n = con.execute("SELECT COUNT(*) c FROM buys").fetchone()["c"] + 1
     code = "B%04d" % n
     # a purchase is charged at the exact price — the tail belongs to top-ups only
-    if QR_CURRENCY.upper() == "USD":
-        amount, cur = "%.2f" % (p["cents"] / 100.0), "USD"
-    else:
-        amount, cur = str(int(round(p["cents"] / 100.0 * KHR_RATE))), "KHR"
+    amount, cur = "%.2f" % (p["cents"] / 100.0), "USD"
     con.execute("INSERT INTO buys(uid,mi,pi,cents,pay_amount,pay_currency,code,status,deadline,created) "
                 "VALUES(?,?,?,?,?,?,?,'wait',?,?)",
                 (uid, mi, pi, p["cents"], amount, cur, code,
@@ -2654,7 +2650,8 @@ def start_topup(uid, cents):
                     print("[qr] register: %s" % e)
             return
 
-    replace(uid, text + "\n\n" + PAY_LINK, kb_topup(uid))
+    replace(uid, text + "\n\nQR failed to render. Send the amount again "
+                         "or use /start.", kb_topup(uid))
 
 
 def cb_tu(uid, chat_id, mid, idx, cb):
@@ -2666,6 +2663,10 @@ def cb_tu(uid, chat_id, mid, idx, cb):
 
 
 def make_qr(code, amount, currency):
+    # pinned: every QR this bot draws is a dollar QR, whatever the caller says
+    currency = "USD"
+    if isinstance(amount, str) and "." not in amount:
+        amount = "%.2f" % float(amount)
     try:
         import khqr as khqr_mod
     except Exception as e:
