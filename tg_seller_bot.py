@@ -395,10 +395,15 @@ def set_lang(uid, code):
 
 
 PREM_SLOTS = {
-    "hi": "\U0001F44B", "wallet": "\U0001F4B3", "online": "\U0001F7E2",
-    "key": "\U0001F511", "buy": "\U0001F6D2", "topup": "\U0001F4B5",
+    "hi": "\U0001F3AE", "wallet": "\U0001F4B3", "online": "\U0001F7E2",
+    "key": "\U0001F5DD", "buy": "\U0001F6D2", "topup": "\U0001F4B0",
     "check": "\u2705", "fire": "\U0001F525", "crown": "\U0001F451",
     "gift": "\U0001F381", "clock": "\u23F3", "box": "\U0001F4E6",
+    "lightning": "\u26A1", "star": "\u2B50", "globe": "\U0001F310",
+    "link": "\U0001F517", "chat": "\U0001F4AC", "megaphone": "\U0001F4E3",
+    "warn": "\u26A0", "phone": "\U0001F4F1", "signal": "\U0001F4F6",
+    "stop": "\u26D4", "cross": "\u274C", "new": "\U0001F195",
+    "money": "\U0001F4B0", "diamond": "\U0001F48E",
 }
 
 
@@ -2307,12 +2312,12 @@ def qr_caption(uid, cents, amount, cur, code):
         line = ("Pay        <b>%s</b>  riel\n"
                 "<i>Send riel only. The QR charges %s, never %s USD.</i>\n"
                 % (pay, pay, amount))
-    return ("<b>Top up %s</b>\n\n"
+    return ("%s <b>Top up %s</b>\n\n"
             "%s"
             "Credit     <b>%s</b>\n"
             "Ref        <code>%s</code>\n\n"
             "%s\n%s%s"
-            % (money(cents), line, money(cents), code,
+            % (prem("topup"), money(cents), line, money(cents), code,
                tr(uid, "valid", TOPUP_TTL // 60), tr(uid, "auto"),
                pay_link_line()))
 
