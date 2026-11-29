@@ -1493,6 +1493,34 @@ def kb_modes(uid=None):
     }
 
 
+def buy_text(uid):
+    return (tr(uid, "choose_product") +
+            "\n\n💳 Wallet <b>%s</b>" % money(balance(uid)))
+
+
+def buy_kb(uid):
+    rows = []
+    for i, m in enumerate(MODES):
+        rows.append([{"text": m["label"], "callback_data": "mode:%d" % i,
+                      "style": "success"}])
+    try:
+        games = pk_games()
+    except Exception:
+        games = []
+    for g in games[:8]:
+        pk = g.get("packages") or []
+        if not pk:
+            continue
+        cheap = min(pk, key=lambda x: pk_sell_price(x))
+        rows.append([{"text": "%s · %s" % (g["name"][:24], money(pk_sell_price(cheap))),
+                      "callback_data": "cat:g:%d" % g["id"], "style": "primary"}])
+    if len(games) > 8:
+        rows.append([{"text": "🌐 All %d games" % len(games),
+                      "callback_data": "cat:home", "style": "primary"}])
+    rows.append([{"text": "🏠 Menu", "callback_data": "home", "style": "danger"}])
+    return rows
+
+
 def plans_for(mi):
     """PLANS with the price that belongs to this product."""
     cents = MODES[mi].get("cents") if 0 <= mi < len(MODES) else None
@@ -1818,7 +1846,7 @@ def handle_reply(uid, text):
 
     if act == "buy":
         set_state(uid, "modes")
-        replace(uid, tr(uid, "choose_product"), kb_modes(uid))
+        replace_inline(uid, buy_text(uid), buy_kb(uid))
         return True
 
     if act == "topup":
@@ -2897,7 +2925,7 @@ def pk_call(method, path, body=None, token=None):
     req = urllib.request.Request(PK_BASE + path, data=data, headers=h, method=method)
     ctx = ssl.create_default_context()
     try:
-        with urllib.request.urlopen(req, timeout=25, context=ctx) as r:
+        with urllib.request.urlopen(req, timeout=12, context=ctx) as r:
             return r.status, json.loads(r.read().decode("utf-8", "replace") or "{}")
     except urllib.error.HTTPError as e:
         try:
@@ -3447,8 +3475,8 @@ def handle_update(u):
                     kv_set("cfg:pkpass", args[1])
                     try:
                         pk_token(True)
-                        bal = pk_balance()
-                        note = "login ok · balance %s" % bal
+                        games = pk_games(True)
+                        note = "login ok · %d games" % len(games)
                     except Exception as e:
                         note = "FAIL %s" % str(e)[:120]
                     try:
