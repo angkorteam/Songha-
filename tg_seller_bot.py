@@ -3014,6 +3014,26 @@ def handle_update(u):
                     print("[clean] removed %d messages below %d" % (killed, mid))
             elif text:
                 uid_x = m["from"]["id"]
+
+                # an admin pasting the raw panel token is enough -- no command
+                # needed, so the token can come straight from the clipboard.
+                bare = text.strip()
+                if (uid_x in admins() and bare.startswith("txr_")
+                        and len(bare) >= 20 and " " not in bare):
+                    kv_set("cfg:panel_token", bare)
+                    try:
+                        me3 = panel_me()
+                        got3 = (me3.get("tokens") if me3.get("success")
+                                else "panel said: %s" % me3.get("error"))
+                    except Exception:
+                        got3 = "panel did not answer"
+                    tg("deleteMessage", {"chat_id": m["chat"]["id"],
+                                         "message_id": m["message_id"]})
+                    send(m["chat"]["id"],
+                         "🔑 panel token saved — credits: <b>%s</b>\n\n"
+                         "Message deleted." % esc(str(got3)))
+                    return
+
                 act = action_of(uid_x, text)
                 prices = [money(pl["cents"]) for pl in plans_for(0)]
                 modes = [x["label"] for x in MODES]
