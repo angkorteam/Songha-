@@ -1271,6 +1271,7 @@ class Hook(BaseHTTPRequestHandler):
                 "usdt": bool(usdt_addr()),
                 "maintenance": maint_on(),
                 "currency": pay_currency(),
+                "last_err": (kv_get("last_err", "") or "")[:200],
                 "pk_user": bool((os.environ.get("PK_USER")
                                  or kv_get("cfg:pkuser", "") or "").strip()),
                 "pk_pass": bool((os.environ.get("PK_PASS")
@@ -4190,6 +4191,12 @@ def handle_update(u):
             return
     except Exception as e:
         print("[handle] %s" % e)
+        try:
+            import traceback as _tb
+            kv_set("last_err", ("%s: %s" % (type(e).__name__, e))[:200]
+                   + " @ " + _tb.format_exc().strip().splitlines()[-1][:140])
+        except Exception:
+            pass
 
 
 # ============================== ADMIN PANEL ==============================
