@@ -2134,6 +2134,8 @@ def ticker():
         n += 1
         try:
             tick_once()
+            if PAYWAY_ON:
+                payway_poll()
             binance_poll()
             if n % 3 == 0:
                 usdt_poll()
@@ -2670,6 +2672,140 @@ def start_topup_usdt(uid, cents):
     replace(uid, text, kb_topup(uid))
 
 
+PAYWAY_BASE = "https://link.payway.com.kh"
+PAYWAY_LINK = "ABAPAYMO591350G"
+PAYWAY_ON = True
+
+
+def pw_device():
+    """Stable device id PayWay sees; random once, kept in the DB."""
+    dev = (kv_get("cfg:pw_device", "") or "").strip()
+    if len(dev) == 10:
+        return dev
+    import secrets as _s
+    alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    dev = "".join(_s.choice(alphabet) for _ in range(10))
+    kv_set("cfg:pw_device", dev)
+    return dev
+
+
+def _pw_hash(*parts):
+    import hashlib
+    return hashlib.sha512("".join(str(x) for x in parts).encode()).hexdigest()
+
+
+def _pw_json(path, body):
+    import urllib.request
+    import ssl
+    req = urllib.request.Request(
+        PAYWAY_BASE + path,
+        data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json", "Accept": "application/json",
+                 "language": "en", "Origin": PAYWAY_BASE,
+                 "Referer": PAYWAY_BASE + "/" + PAYWAY_LINK,
+                 "User-Agent": "Mozilla/5.0"},
+        method="POST")
+    ctx = ssl.create_default_context()
+    with urllib.request.urlopen(req, timeout=25, context=ctx) as r:
+        return json.loads(r.read().decode("utf-8", "replace"))
+
+
+def payway_create(amount, code):
+    """Real PayWay QR for this amount: same merchant, same Telegram feed."""
+    import re as _re
+    import urllib.request
+    import ssl
+    req = urllib.request.Request(PAYWAY_BASE + "/" + PAYWAY_LINK,
+                                 headers={"User-Agent": "Mozilla/5.0"})
+    ctx = ssl.create_default_context()
+    with urllib.request.urlopen(req, timeout=25, context=ctx) as r:
+        html = r.read().decode("utf-8", "replace")
+    m1 = _re.search(r'aba_data\s*=\s*"([^"]+)"', html)
+    m2 = _re.search(r'request_time\s*:\s*"([0-9]{14})"', html) or \
+        _re.search(r'request_time\s*=\s*"([0-9]{14})"', html)
+    if not (m1 and m2):
+        raise RuntimeError("payway page: unable to read session")
+    aba_data = m1.group(1)
+    for esc, ch in (("\\u002F", "/"), ("\\u002B", "+"), ("\\u003D", "=")):
+        aba_data = aba_data.replace(esc, ch)
+    req_time = m2.group(1)
+
+    add = json.dumps({"amount": amount}, separators=(",", ":"))
+    body = {"additional_fields": add, "request_time": req_time,
+            "aba_data": aba_data, "hash": _pw_hash(req_time, aba_data, add)}
+    res = _pw_json("/api/pw-app/v1/payment/gateway/list-payment-options", body)
+    qr = res.get("qr_string")
+    if not qr:
+        raise RuntimeError("payway: no qr_string (%s)" % str(res.get("status"))[:80])
+    payload = {"code": code, "client_id": res.get("client_id"),
+               "qr": qr, "amount": amount,
+               "expire": int(res.get("expire_in") or 0),
+               "at": int(time.time())}
+    kv_set("pw:%s" % code, json.dumps(payload))
+    return payload
+
+
+def payway_paid(client_id):
+    """True once the link stops asking for a QR."""
+    now = time.strftime("%Y%m%d%H%M%S")
+    dev = pw_device()
+    body = {"device_id": dev, "request_time": now, "client_id": client_id,
+            "hash": _pw_hash(client_id, dev, now)}
+    try:
+        res = _pw_json("/api/pw-app/v1/payment-link/check-payment-status", body)
+    except Exception as e:
+        print("[pw] poll %s" % e)
+        return None
+    data = res.get("data") or {}
+    action = (data.get("action") or "").lower()
+    return {"action": action, "code": (res.get("status") or {}).get("code"),
+            "raw": json.dumps(res)[:200]}
+
+
+def payway_poll():
+    con = db()
+    rows = con.execute("SELECT code FROM topups WHERE status='wait'").fetchall()
+    con.close()
+    for r in rows:
+        code = r["code"]
+        blob = kv_get("pw:%s" % code)
+        if not blob:
+            continue
+        try:
+            info = json.loads(blob)
+        except Exception:
+            continue
+        cid = info.get("client_id")
+        if not cid:
+            continue
+        st = payway_paid(cid)
+        if st is None:
+            continue
+        act = st["action"]
+        if act in ("request_qr", "", "wait_for_pay"):
+            continue
+        if act in ("success", "paid", "completed", "payment_success",
+                   "transaction_completed"):
+            con = db()
+            cur = con.execute("UPDATE topups SET status='paid' WHERE code=? AND status='wait'",
+                              (code,))
+            con.commit()
+            ok = cur.rowcount == 1
+            con.close()
+            if ok:
+                row = con if False else None
+                con = db()
+                t = con.execute("SELECT * FROM topups WHERE code=?", (code,)).fetchone()
+                con.close()
+                credit_balance(t["uid"], t["cents"], "payway %s" % code,
+                               t["qr_mid"], code)
+                print("[pw] credited %s (%s)" % (code, act))
+        else:
+            print("[pw] %s action=%s" % (code, act))
+            for a in admins():
+                send(a, "💳 PayWay %s: <code>%s</code>\n%s" % (code, act, st["raw"]))
+
+
 def start_topup(uid, cents):
     last = kv_get("last_topup:%d" % uid)
     if last and time.time() - float(last) < 3:
@@ -2709,7 +2845,20 @@ def start_topup(uid, cents):
     deadline = int(time.time()) + TOPUP_TTL
     text = qr_caption(uid, cents, amount, cur, code)
 
-    if STATIC_KHQR and qr_on():
+    png = None
+    if PAYWAY_ON:
+        try:
+            pw = payway_create(amount, code)
+            png = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                               "qr_%s.png" % code)
+            import khqr as _k
+            _k.render(pw["qr"], png, box=9, border=3)
+            print("[pw] qr %s %s" % (code, amount))
+        except Exception as e:
+            print("[pw] create failed: %s" % e)
+            png = None
+
+    if not png and STATIC_KHQR and qr_on():
         png = make_qr(code, amount, cur)
         if png:
             r = replace(uid, text, kb_topup(uid), media=png)
