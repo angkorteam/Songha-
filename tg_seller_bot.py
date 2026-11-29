@@ -3804,6 +3804,11 @@ def handle_update(u):
                 if m["from"]["id"] not in admins():
                     return
                 out = {}
+                prem_out = {}
+                for slot in PREM_SLOTS:
+                    eid = (kv_get("prem:%s" % slot, "") or "").strip()
+                    if eid:
+                        prem_out[slot] = eid
                 for m in MODES:
                     slot = m.get("emoji_slot") or ("mode_%s" % m["key"])
                     eid = (kv_get("prem:%s" % slot, "") or "").strip()
@@ -3814,8 +3819,10 @@ def handle_update(u):
                     if eid:
                         out["game_%d" % g["id"]] = {"name": g["name"], "id": eid}
                 send(m["chat"]["id"],
-                     "🎯 <b>game_icons.json</b>\n\n<code>%s</code>"
-                     % esc(json.dumps(out, ensure_ascii=False)))
+                     "🎯 <b>game_icons.json</b>\n\n<code>%s</code>\n\n"
+                     "🎨 <b>prem.json</b>\n\n<code>%s</code>"
+                     % (esc(json.dumps(out, ensure_ascii=False)),
+                        esc(json.dumps(prem_out, ensure_ascii=False))))
             elif low.startswith("/premexport"):
                 if m["from"]["id"] not in admins():
                     return
