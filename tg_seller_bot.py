@@ -2876,6 +2876,21 @@ def h_give(msg, args):
          % (money(cents), money(balance(uid))))
 
 
+def pay_chat_ids():
+    """Groups allowed to report payments. Bound from inside the group with
+    /paygroup, so no env var and no redeploy is needed."""
+    raw = (kv_get("cfg:paychats", "") or "").strip()
+    ids = set(PAY_CHAT_IDS)
+    for part in re.split(r"[,\s]+", raw):
+        if not part:
+            continue
+        try:
+            ids.add(int(part))
+        except ValueError:
+            continue
+    return ids
+
+
 def handle_update(u):
     try:
         # ---- payment notification groups / channels (ABA, PayWay, PPay) ----
@@ -2890,7 +2905,23 @@ def handle_update(u):
                     mid = g.get("message_id")
                     src = g.get("sender_chat", {}).get("title") or g["chat"].get("title", "")
 
-                    if PAY_CHAT_IDS and cid not in PAY_CHAT_IDS:
+                    bound = pay_chat_ids()
+                    if txt.strip().lower().startswith("/paygroup"):
+                        who = (g.get("from") or {}).get("id")
+                        if who not in admins():
+                            print("[grp] /paygroup refused for %s" % who)
+                            return
+                        cur_ids = [i for i in re.split(r"[,\s]+",
+                                                       kv_get("cfg:paychats", "") or "")
+                                   if i]
+                        if str(cid) not in cur_ids:
+                            cur_ids.append(str(cid))
+                        kv_set("cfg:paychats", ",".join(cur_ids))
+                        send(cid, "✅ this chat now reports payments\n<code>%d</code>"
+                                  "\n%s" % (cid, src))
+                        print("[grp] bound chat=%s" % cid)
+                        return
+                    if cid not in bound:
                         print("[grp] ignored chat=%s (%s)" % (cid, src))
                         return
 
