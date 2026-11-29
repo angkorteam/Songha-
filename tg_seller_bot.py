@@ -2874,6 +2874,233 @@ def payway_poll_buys():
         print("[pw] buy %s delivered=%s %s" % (code, ok, msg))
 
 
+# ========================= PANEL 2 (panelkey.shop) =========================
+PK_BASE = "https://reseller.panelkey.shop"
+PK_USER = "Angkor"
+PK_PASS = "Angkor25346"
+PK_MARKUP = 2.0              # sell at twice the panel cost
+
+
+def pk_call(method, path, body=None, token=None):
+    import urllib.request
+    import urllib.error
+    import ssl
+    data = json.dumps(body).encode() if body is not None else None
+    h = {"Accept": "application/json", "User-Agent": "angkor-shop/1.0",
+         "Origin": PK_BASE, "Referer": PK_BASE + "/"}
+    if data:
+        h["Content-Type"] = "application/json"
+    if token:
+        h["Authorization"] = "Bearer " + token
+    req = urllib.request.Request(PK_BASE + path, data=data, headers=h, method=method)
+    ctx = ssl.create_default_context()
+    try:
+        with urllib.request.urlopen(req, timeout=25, context=ctx) as r:
+            return r.status, json.loads(r.read().decode("utf-8", "replace") or "{}")
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.loads(e.read().decode("utf-8", "replace") or "{}")
+        except Exception:
+            return e.code, {}
+
+
+def pk_token(force=False):
+    """JWT lives ~15 minutes; cache it and refresh on 401."""
+    if not force:
+        blob = kv_get("pk:tok")
+        if blob:
+            try:
+                t = json.loads(blob)
+                if t.get("exp", 0) > time.time() + 60:
+                    return t["token"]
+            except Exception:
+                pass
+    st, res = pk_call("POST", "/api/v1/auth/login",
+                      {"username": PK_USER, "password": PK_PASS})
+    tok = res.get("access_token")
+    if not tok:
+        raise RuntimeError("panel2 login failed: %s" % str(res)[:120])
+    kv_set("pk:tok", json.dumps({"token": tok, "exp": time.time() + 600}))
+    return tok
+
+
+def pk_games(force=False):
+    if not force:
+        blob = kv_get("pk:games")
+        if blob:
+            try:
+                g = json.loads(blob)
+                if g.get("at", 0) > time.time() - 300:
+                    return g["items"]
+            except Exception:
+                pass
+    st, res = pk_call("GET", "/api/v1/games", token=pk_token())
+    items = [g for g in (res.get("items") or []) if g.get("status") == "active"]
+    kv_set("pk:games", json.dumps({"at": time.time(), "items": items}))
+    return items
+
+
+def pk_buy(game_id, days, unit, qty=1):
+    body = {"game_id": game_id, "duration_days": days,
+            "duration_unit": unit, "quantity": qty}
+    st, res = pk_call("POST", "/api/v1/keys/purchase", body, token=pk_token())
+    if st == 401:
+        st, res = pk_call("POST", "/api/v1/keys/purchase", body, token=pk_token(True))
+    return st, res
+
+
+def pk_balance():
+    st, res = pk_call("GET", "/api/v1/wallet", token=pk_token())
+    return res.get("balance") if st == 200 else None
+
+
+def pk_price(cost):
+    """Panel cost -> what the shop charges."""
+    try:
+        cents = int(round(float(cost) * PK_MARKUP * 100))
+    except Exception:
+        return 100
+    return max(cents, 100)
+
+
+def pk_sell_price(pkg):
+    return pk_price(pkg.get("price") or 0)
+
+
+def cat_text():
+    games = pk_games()
+    if not games:
+        return "🌐 <b>Catalog</b>\n\nempty or panel unreachable."
+    out = ["🌐 <b>Catalog</b>", ""]
+    for g in games[:10]:
+        pk = g.get("packages") or []
+        if not pk:
+            continue
+        cheap = min(pk, key=lambda x: pk_sell_price(x))
+        out.append("%s — %s" % (esc(g["name"]), money(pk_sell_price(cheap))))
+    out.append("")
+    out.append("Pick one below.")
+    return "\n".join(out)
+
+
+def cat_kb():
+    games = pk_games()
+    rows = []
+    for g in games[:10]:
+        if not (g.get("packages") or []):
+            continue
+        pk = g.get("packages") or []
+        cheap = min(pk, key=lambda x: pk_sell_price(x))
+        rows.append([{"text": "%s · %s" % (g["name"][:26], money(pk_sell_price(cheap))),
+                      "callback_data": "cat:g:%d" % g["id"], "style": "primary"}])
+    rows.append([{"text": "🏠 Menu", "callback_data": "home", "style": "danger"}])
+    return rows
+
+
+def cb_cat(uid, cid, mid, cb, gid):
+    games = pk_games()
+    g = next((x for x in games if int(x["id"]) == int(gid)), None)
+    if not g:
+        answer(cb, "gone")
+        return
+    rows = []
+    for i, pkg in enumerate(g.get("packages") or []):
+        if pkg.get("stock") == 0:
+            continue
+        rows.append([{"text": "%s · %s" % (pkg["name"], money(pk_sell_price(pkg))),
+                      "callback_data": "cat:b:%d:%d" % (g["id"], i), "style": "success"}])
+    rows.append([{"text": "⬅ Back", "callback_data": "cat:home", "style": "danger"}])
+    answer(cb)
+    show(uid, mid, "🎮 <b>%s</b>\n\nWallet <b>%s</b>\n\nPick a duration."
+         % (esc(g["name"]), money(balance(uid))), rows)
+
+
+def cb_cat_buy(uid, cid, mid, cb, gid, idx):
+    games = pk_games()
+    g = next((x for x in games if int(x["id"]) == int(gid)), None)
+    if not g:
+        answer(cb, "gone")
+        return
+    pkgs = g.get("packages") or []
+    if not (0 <= idx < len(pkgs)):
+        answer(cb, "bad")
+        return
+    pkg = pkgs[idx]
+    cents = pk_sell_price(pkg)
+    answer(cb, "charging…")
+
+    con = db()
+    try:
+        cur = con.execute("UPDATE users SET balance=balance-? WHERE uid=? AND balance>=?",
+                          (cents, uid, cents))
+        con.commit()
+        paid = cur.rowcount == 1
+    except Exception:
+        con.rollback()
+        paid = False
+    finally:
+        con.close()
+
+    if not paid:
+        show(uid, mid, "Not enough balance.\n\nWallet <b>%s</b> · price <b>%s</b>\n\n"
+                       "Top up first." % (money(balance(uid)), money(cents)),
+             [[{"text": "🔝 Top Up", "callback_data": "topup", "style": "success"}],
+              [{"text": "⬅ Back", "callback_data": "cat:home", "style": "danger"}]])
+        return
+
+    st, res = pk_buy(g["id"], pkg["duration_days"], pkg.get("duration_unit") or "day")
+    key = None
+    if st in (200, 201):
+        for path_ in (("key",), ("license_key",), ("data", "key"), ("item", "key")):
+            node = res
+            ok = True
+            for k in path_:
+                if isinstance(node, dict) and k in node:
+                    node = node[k]
+                else:
+                    ok = False
+                    break
+            if ok and isinstance(node, str):
+                key = node
+                break
+        if not key:
+            for k in ("keys", "items"):
+                arr = res.get(k)
+                if isinstance(arr, list) and arr:
+                    first = arr[0]
+                    key = (first.get("license_key") or first.get("key")
+                           if isinstance(first, dict) else str(first))
+                    if key:
+                        break
+
+    if not key:
+        con = db()
+        con.execute("UPDATE users SET balance=balance+? WHERE uid=?", (cents, uid))
+        con.commit()
+        con.close()
+        err = res.get("error") or res
+        show(uid, mid, "Mint failed, refunded.\n<code>%s</code>" % esc(str(err)[:160]),
+             [[{"text": "⬅ Back", "callback_data": "cat:home", "style": "danger"}]])
+        for a in admins():
+            send(a, "⚠️ panel2 mint failed %s: %s"
+                 % (esc(g["name"]), esc(str(err)[:160])))
+        return
+
+    con = db()
+    con.execute("INSERT INTO keys(uid,days,key,cents,at,mode) VALUES(?,?,?,?,?,?)",
+                (uid, int(pkg["duration_days"]), key, cents, int(time.time()), g["name"]))
+    con.commit()
+    con.close()
+    show(uid, mid,
+         "✅ <b>%s</b> · %s\n\n<code>%s</code>\n\nCopy it. It is yours."
+         % (esc(g["name"]), esc(pkg["name"]), esc(key)),
+         [[{"text": "🔑 My orders", "callback_data": "orders", "style": "primary"}],
+          [{"text": "🏠 Menu", "callback_data": "home", "style": "success"}]])
+    for a in admins():
+        send(a, "🌐 Sold %s %s → <code>%d</code> (%s)"
+             % (esc(g["name"]), esc(pkg["name"]), uid, money(cents)))
+
+
 def start_topup(uid, cents):
     last = kv_get("last_topup:%d" % uid)
     if last and time.time() - float(last) < 3:
@@ -3203,6 +3430,13 @@ def handle_update(u):
                 h_start(m)
             elif low.startswith("/help"):
                 h_help(m)
+            elif low.startswith("/catalog"):
+                replace_inline(m["from"]["id"], cat_text(), cat_kb())
+            elif low.startswith("/pkbal"):
+                if m["from"]["id"] in admins():
+                    bal = pk_balance()
+                    send(m["chat"]["id"], "🌐 panel2 balance: <b>%s</b>"
+                         % esc(str(bal if bal is not None else "unreachable")))
             elif low.startswith("/mykeys"):
                 h_mykeys(m)
             elif low.startswith("/testsell"):
@@ -3501,7 +3735,17 @@ def handle_update(u):
             mid = q["message"]["message_id"]
             d = q.get("data") or ""
             cb = q["id"]
-            if d.startswith("adm:"):
+            if d.startswith("cat:"):
+                part = d.split(":")
+                if part[1] == "home":
+                    answer(cb)
+                    ui_clear(uid, keep=None)
+                    replace_inline(uid, cat_text(), cat_kb())
+                elif part[1] == "g":
+                    cb_cat(uid, cid, mid, cb, int(part[2]))
+                elif part[1] == "b":
+                    cb_cat_buy(uid, cid, mid, cb, int(part[2]), int(part[3]))
+            elif d.startswith("adm:"):
                 part = d.split(":")
                 if uid not in admins():
                     answer(cb, "no")
