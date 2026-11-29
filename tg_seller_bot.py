@@ -1569,8 +1569,9 @@ def kb_modes(uid=None):
 
 
 def buy_text(uid):
-    return (tr(uid, "choose_product") +
-            "\n\n💳 Wallet <b>%s</b>" % money(balance(uid)))
+    return ("%s %s\n\n%s Wallet <b>%s</b>"
+            % (prem("buy"), tr(uid, "choose_product"),
+               prem("wallet"), money(balance(uid))))
 
 
 def buy_kb(uid):
@@ -1955,7 +1956,9 @@ def handle_reply(uid, text):
         spent = con.execute("SELECT COALESCE(SUM(cents),0) s FROM keys WHERE uid=?",
                             (uid,)).fetchone()["s"]
         con.close()
-        replace(uid, tr(uid, "wallet", money(r["balance"]), money(spent)), kb_menu(uid))
+        replace(uid, "%s " % prem("wallet")
+                + tr(uid, "wallet", money(r["balance"]), money(spent)),
+                kb_menu(uid))
         return True
 
     if act == "contact":
